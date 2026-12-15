@@ -1,0 +1,78 @@
+name: Deploy to Azure
+
+# Розгортає інфраструктуру (infra/main.bicep) і код функції. Сам бот у GitHub Actions не працює —
+# він крутиться в Azure за таймером. Тут лише доставка змін.
+on:
+  push:
+    branches: [main]
+    paths:
+      - infra/**
+      - check.py
+      - function_app.py
+      - host.json
+      - requirements.txt
+      - .github/workflows/deploy.yml
+  workflow_dispatch:
+
+permissions:
+  id-token: write # OIDC-вхід в Azure без пароля
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python test_logic.py
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Інфраструктура (Bicep)
+        id: infra
+        env:
+          RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+          SCHEDULE: ${{ vars.CHECK_SCHEDULE || '0 */5 * * * *' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          test -n "$RG" || { echo "::error::задайте змінну репозиторію AZURE_RESOURCE_GROUP"; exit 1; }
+          app=$(az deployment group create \
+            --resource-group "$RG" \
+            --name "loe-${GITHUB_RUN_ID}" \
+            --template-file infra/main.bicep \
+            --parameters checkSchedule="$SCHEDULE" \
+                         telegramBotToken="$TELEGRAM_BOT_TOKEN" \
+                         telegramChatId="$TELEGRAM_CHAT_ID" \
+            --query properties.outputs.functionAppName.value -o tsv)
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+          echo "Function App: $app"
+
+      - name: Пакет функції
+        run: |
+          mkdir dist
+          cp check.py function_app.py host.json requirements.txt dist/
+
+      - uses: Azure/functions-action@v1
+        with:
+          app-name: ${{ steps.infra.outputs.app }}
+          package: dist
+          sku: flexconsumption
+          remote-build: true # залежності з requirements.txt ставить Azure

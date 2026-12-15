@@ -15,7 +15,7 @@ python check.py --now 02:30 # підмінити локальний час (пе
 python check.py --state /tmp/s.json   # інший файл стану
 
 TELEGRAM_BOT_TOKEN=... TELEGRAM_CHAT_ID=... python check.py   # бойовий запуск локально (стан у файлі)
-func azure functionapp publish <app>   # розгортання в Azure (з кореня репозиторію)
+# розгортання: пуш у main -> .github/workflows/deploy.yml (тести -> infra/main.bicep -> код)
 ```
 
 `test_logic.py` — не pytest, а лінійний скрипт із власним `check_that()`. Окремий тест запускається
@@ -83,9 +83,11 @@ func azure functionapp publish <app>   # розгортання в Azure (з к�
   шукає пункти за назвою у важкому ендпоінті й перезаписує `state["item_ids"]`.
 - `ParseError` на непорожньому `rawHtml` означає, що LOE змінив формат. Тоді шлеться **одне** попередження,
   а `state["parse_alert"]` не дає повторювати його щозапуску; прапорець скидається, коли парсинг ожив.
-- Мережеві збої: 3 спроби з backoff, далі виняток: в Azure запуск стає червоним
-  в Invocations, у CLI — трейсбек. У Telegram вони навмисно
-  не йдуть. `fetch_json()` ловить `OSError` **і** `http.client.HTTPException`: важкий ендпоінт реально
+- Мережеві збої: 3 спроби з backoff, далі `FetchError` зі `status`. `fetch_items()` його ловить і веде
+  `state["fetch_fail"]`: на 403/429/451 (`BLOCK_CODES`, схоже на бан) — одне попередження одразу і без
+  повторів запиту; на інші збої — лише якщо тривають `OUTAGE_ALERT_MIN` (30 хв). Коли дані знову йдуть і
+  попередження було — «відновився». Виняток назовні не летить навмисно: в Azure output binding тоді не
+  запише стан, і лічильник збою губився б. `fetch_json()` ловить `OSError` **і** `http.client.HTTPException`: важкий ендпоінт реально
   віддає `IncompleteRead`.
 
 ### Heartbeat
@@ -95,7 +97,11 @@ func azure functionapp publish <app>   # розгортання в Azure (з к�
 
 ## Розгортання: Azure Functions
 
-`function_app.py` — таймер `0 */5 * * * *`, план Flex Consumption. Стан — blob `loe-state/state.json`
+`function_app.py` — таймер `%CHECK_SCHEDULE%` (app setting, за замовчуванням `0 */5 * * * *`),
+план Flex Consumption. Інфраструктура — `infra/main.bicep`, розгортання — `.github/workflows/deploy.yml`
+(OIDC-вхід, Bicep, потім `Azure/functions-action` з `remote-build`). Storage без ключів: функція
+ходить через managed identity (`AzureWebJobsStorage__accountName` + Storage Blob Data Owner), тому
+deploy-обліковці потрібен Owner на групу ресурсів — Contributor не може видати роль. Стан — blob `loe-state/state.json`
 у storage account `AzureWebJobsStorage`, через input/output binding, без SDK. Секрети
 `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` — у App settings.
 
@@ -105,10 +111,11 @@ func azure functionapp publish <app>   # розгортання в Azure (з к�
 - Таймерна функція — синглтон через blob-лок; це заміна `concurrency` з GitHub Actions.
 - `print` до журналу Azure не доходить, тому `function_app.py` підміняє `check.log` на `logging.info`.
   У коді, що виконується в Azure, пишіть через `log()`, а не `print()`.
-- `.funcignore` прибирає тести, документацію й локальний `state.json` з пакета.
+- Пакет у воркфлоу збирається явним списком файлів (`dist/`); `.funcignore` — лише для ручного `func publish`.
+  Новий модуль для функції треба додати в крок «Пакет функції».
 
-GitHub Actions більше не використовується: GitHub для цього репозиторію не запускав `schedule` взагалі.
-Не повертайте воркфлоу паралельно з Azure — у них різні стани, і кожне сповіщення прийде двічі.
+GitHub Actions лише розгортає: `schedule` GitHub для цього репозиторію не запускав взагалі. Не повертайте
+воркфлоу, що сам запускає `check.py`, паралельно з Azure — у них різні стани, і кожне сповіщення прийде двічі.
 
 Локальний `state.json` (у `.gitignore`) і стан в Azure незалежні.
 

@@ -186,5 +186,32 @@ check_that("status показує порожній слот", "порожньо"
 quiet_report = check.status_report(state({"15.12.2026": {"intervals": [["16:00", "20:30"]], "asof": "x"}}), live, NOW)
 check_that("status без змін -> повідомлення немає", "(нічого — змін немає)" in quiet_report, True)
 
+print("\nнедоступність сайту")
+from datetime import timedelta
+banned = check.FetchError("403", status=403)
+st = state()
+alert = check.fetch_failed(st, NOW, banned)
+check_that("бан (403) -> попередження одразу", "заблокували" in (alert or ""), True)
+check_that("бан повторно -> тиша", check.fetch_failed(st, NOW + timedelta(minutes=5), banned), None)
+check_that("сайт ожив -> «відновився»", "відновився" in (check.fetch_ok(st) or ""), True)
+check_that("після відновлення збій скинуто", st["fetch_fail"], None)
+check_that("успіх без збою -> тиша", check.fetch_ok(state()), None)
+
+timeout = check.FetchError("timed out")
+st = state()
+check_that("таймаут -> спершу тиша", check.fetch_failed(st, NOW, timeout), None)
+check_that("таймаут 10 хв -> ще тиша", check.fetch_failed(st, NOW + timedelta(minutes=10), timeout), None)
+late = check.fetch_failed(st, NOW + timedelta(minutes=35), timeout)
+check_that("таймаут 35 хв -> попередження", "не відповідає вже 35 хв" in (late or ""), True)
+check_that("разовий збій без попередження -> «відновився» не шлемо", check.fetch_ok(state()), None)
+
+real_load = check.load_items
+def broken(_state):
+    raise check.FetchError("403", status=403)
+check.load_items = broken
+st = state()
+check_that("run_once при бані -> лише попередження", "заблокували" in (check.run_once(st, NOW) or ""), True)
+check.load_items = real_load
+
 print("\n{}".format("УСЕ ЗЕЛЕНЕ" if not failures else "ПРОВАЛЕНО: {}".format(failures)))
 raise SystemExit(1 if failures else 0)

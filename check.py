@@ -55,6 +55,18 @@ class ParseError(Exception):
     pass
 
 
+class FetchError(RuntimeError):
+    """Сайт LOE не віддав дані. status — HTTP-код, якщо він був."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+BLOCK_CODES = (403, 429, 451)  # схоже на бан: шлемо попередження одразу
+OUTAGE_ALERT_MIN = 30  # інші збої (таймаути, 5xx) — лише якщо тривають довше
+
+
 # --------------------------------------------------------------------------- net
 
 
@@ -68,9 +80,11 @@ def fetch_json(url, retries=3):
         # OSError покриває URLError/HTTPError/обриви з'єднання, HTTPException — IncompleteRead
         except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
             last = exc
+            if getattr(exc, "code", None) in BLOCK_CODES:
+                break  # на бан повтори лише погіршують справу
             if attempt < retries - 1:
                 time.sleep(2**attempt)
-    raise RuntimeError("не вдалося отримати {}: {}".format(url, last))
+    raise FetchError("не вдалося отримати {}: {}".format(url, last), getattr(last, "code", None))
 
 
 def menu_members(data):
@@ -102,7 +116,9 @@ def load_items(state):
     for slot, item_id in ids.items():
         try:
             item = fetch_json("{}/menu_items/{}".format(API, item_id))
-        except RuntimeError:
+        except FetchError as exc:
+            if exc.status in BLOCK_CODES:
+                raise  # заблоковано — важкий ендпоінт теж не віддасть, а 4 МБ даремно
             healthy = False
             break
         if (item.get("name") or "").strip().lower() != slot:
@@ -167,6 +183,7 @@ def blank_state():
         "item_ids": dict(DEFAULT_IDS),
         "heartbeat": "",
         "parse_alert": False,
+        "fetch_fail": None,  # {"since", "error", "alerted"}, поки сайт недоступний
     }
 
 
@@ -474,12 +491,63 @@ def selftest():
 # --------------------------------------------------------------------------- main
 
 
+def is_quiet(now):
+    return now.hour >= QUIET_START or now.hour < QUIET_END
+
+
+def fetch_failed(state, now, exc):
+    """Сайт не віддав дані: запам'ятати і повернути попередження, якщо час його слати (один раз)."""
+    fail = state.get("fetch_fail") or {"since": now.isoformat(timespec="minutes"), "alerted": False}
+    fail["error"] = str(exc)[:300]
+    state["fetch_fail"] = fail
+    log("сайт недоступний: {}".format(exc))
+    if fail["alerted"]:
+        return None
+    minutes = int((now - datetime.fromisoformat(fail["since"])).total_seconds() // 60)
+    blocked = getattr(exc, "status", None) in BLOCK_CODES
+    if not blocked and minutes < OUTAGE_ALERT_MIN:
+        return None  # разовий збій — не шумимо
+    fail["alerted"] = True
+    if blocked:
+        reason = "Сайт LOE відмовляє в доступі (HTTP {}) — схоже, бота заблокували.".format(exc.status)
+    else:
+        reason = "Сайт LOE не відповідає вже {}.".format(fmt_duration(minutes))
+    return "🚫 <b>Не можу отримати графік</b>\n{}\n\nПоки це триває, сповіщень про зміни не буде. Перевіряйте вручну:\n{}".format(
+        reason, SITE
+    )
+
+
+def fetch_ok(state):
+    """Дані знову йдуть: скинути збій і повернути «відновилося», якщо про збій попереджали."""
+    fail = state.get("fetch_fail")
+    state["fetch_fail"] = None
+    if fail and fail.get("alerted"):
+        return "✅ <b>Доступ до сайту LOE відновився</b>\nСповіщення про зміни знову працюють."
+    return None
+
+
+def fetch_items(state, now):
+    """-> (items або None, службове повідомлення або None). FetchError не пропускає назовні."""
+    try:
+        items = load_items(state)
+    except FetchError as exc:
+        return None, fetch_failed(state, now, exc)
+    return items, fetch_ok(state)
+
+
+def run_once(state, now):
+    """Повний прохід для бойового запуску: -> текст для Telegram або None. Стан оновлює на місці."""
+    items, notice = fetch_items(state, now)
+    text = step(state, items, now) if items is not None else None
+    return "\n\n".join(part for part in (notice, text) if part) or None
+
+
 def step(state, items, now):
     """Один прохід над уже завантаженими пунктами: оновлює state і повертає текст для Telegram або None.
 
     Спільне для CLI (стан у файлі) і Azure Function (стан у blob). Нічого не шле і не зберігає.
     """
-    quiet = now.hour >= QUIET_START or now.hour < QUIET_END
+    quiet = is_quiet(now)
     found, parse_errors = parse_slots(items)
 
     events = detect_events(state, found)
@@ -560,13 +628,11 @@ def main():
     state = load_state(state_path)
     snapshot = json.dumps(state, ensure_ascii=False, sort_keys=True)
 
-    items = load_items(state)
-
     if args.status:
-        print(status_report(state, items, now))
+        print(status_report(state, load_items(state), now))
         return 0
 
-    text = step(state, items, now)
+    text = run_once(state, now)
 
     if text and args.dry_run:
         print("\n--- DRY RUN, повідомлення не надіслано ---")
@@ -577,7 +643,7 @@ def main():
         if not token or not chat_id:
             print("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID не задані", file=sys.stderr)
             return 1
-        send_telegram(text, token, chat_id)
+        send_telegram(text, token, chat_id, silent=is_quiet(now))
         print("надіслано в Telegram ({} символів)".format(len(text)))
 
     if args.dry_run:

@@ -59,40 +59,81 @@ Azure Function (`function_app.py`) раз на 5 хвилин запускає �
 
 ## Розгортання в Azure Functions
 
-План **Flex Consumption**. Безкоштовний грант на підписку щомісяця — 250 000 запусків і 100 000 GB-s;
-бот робить ~8 640 запусків (раз на 5 хв) і кілька тисяч GB-s. Окремо оплачується storage account — копійки.
-Не вмикайте **Always Ready**: на нього грант не діє.
+Інфраструктура описана в `infra/main.bicep`, розгортає її воркфлоу `.github/workflows/deploy.yml`
+на кожен пуш у `main` (якщо змінився код чи шаблон) або вручну (Actions → Deploy to Azure → Run).
+Воркфлоу: тести → Bicep → публікація коду функції.
+
+Що створюється в групі ресурсів:
+
+| Ресурс | Навіщо |
+|---|---|
+| Function App + план Flex Consumption (FC1, 512 МБ) | таймер `CHECK_SCHEDULE`, код з `check.py` |
+| Storage account (без ключів, лише managed identity) | пакет розгортання, локи таймера, стан у `loe-state/state.json` |
+| Application Insights + Log Analytics (ліміт 1 ГБ/добу) | журнал запусків (Invocations) |
+
+### Разове налаштування
 
 ```bash
 # 1. Бот: у Telegram @BotFather -> /newbot -> токен. Потім напишіть боту /start.
 # 2. chat_id:
 curl "https://api.telegram.org/bot<ТОКЕН>/getUpdates"   # -> result[0].message.chat.id
 
-# 3. Ресурси (Azure CLI)
+# 3. Група ресурсів (регіон ресурсів = регіон групи)
 az login
 az group create -n loe-watch -l westeurope
-az storage account create -n <storage> -g loe-watch -l westeurope --sku Standard_LRS
-az functionapp create -g loe-watch -n <app> --storage-account <storage> \
-  --flexconsumption-location westeurope --runtime python --runtime-version 3.12 --instance-memory 512
 
-# 4. Секрети: краще в порталі (Function App -> Settings -> Environment variables),
-#    щоб токен не лишився в історії shell
-#    TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+# 4. Обліковий запис для GitHub (OIDC, без пароля)
+APP_ID=$(az ad app create --display-name loe-watch-deploy --query appId -o tsv)
+az ad sp create --id "$APP_ID"
+az ad app federated-credential create --id "$APP_ID" --parameters '{
+  "name": "github-main",
+  "issuer": "https://token.actions.githubusercontent.com",
+  "subject": "repo:vovanreksi2/loe-2-1-notifier:ref:refs/heads/main",
+  "audiences": ["api://AzureADTokenExchange"]
+}'
+# Owner лише на цю групу: шаблон видає функції роль на storage, Contributor цього не може
+az role assignment create --assignee "$APP_ID" --role Owner \
+  --scope "$(az group show -n loe-watch --query id -o tsv)"
 
-# 5. Публікація (Azure Functions Core Tools), з кореня репозиторію
-func azure functionapp publish <app>
+# 5. Секрети і змінні репозиторію
+gh secret set AZURE_CLIENT_ID --body "$APP_ID"
+gh secret set AZURE_TENANT_ID --body "$(az account show --query tenantId -o tsv)"
+gh secret set AZURE_SUBSCRIPTION_ID --body "$(az account show --query id -o tsv)"
+gh secret set TELEGRAM_BOT_TOKEN
+gh secret set TELEGRAM_CHAT_ID
+gh variable set AZURE_RESOURCE_GROUP --body loe-watch
+# необов'язково, за замовчуванням раз на 5 хв:
+# gh variable set CHECK_SCHEDULE --body '0 */2 * * * *'
 ```
 
-Стан лежить у тому ж storage account: контейнер `loe-state`, blob `state.json`. Поки blob немає,
-бот стартує з чистого стану — перший запуск надішле поточний графік як новий.
+Далі — Actions → **Deploy to Azure** → Run workflow.
 
-Перевірка: Function App → `watch` → Invocations. У журналі видно `ПОДІЯ …` або `змін для групи 2.1 немає`.
-Подивитися або поправити стан вручну:
+Поки blob зі станом порожній, бот стартує з чистого стану: перший запуск надішле поточний графік як новий.
+
+### Ліміти й вартість
+
+Безкоштовний грант Flex Consumption — на підписку щомісяця: 250 000 запусків і 100 000 GB-s.
+Не вмикайте **Always Ready**: на нього грант не діє.
+
+| `CHECK_SCHEDULE` | Запусків/міс | GB-s/міс (512 МБ × 1–3 с) |
+|---|---|---|
+| `0 */5 * * * *` — 5 хв | ~8 600 (3 %) | ~4–13 тис. (4–13 %) |
+| `0 */2 * * * *` — 2 хв | ~21 600 (9 %) | ~11–32 тис. (11–32 %) |
+| `0 * * * * *` — 1 хв | ~43 200 (17 %) | ~22–65 тис. (22–65 %) |
+
+Storage і Application Insights оплачуються окремо — центи на місяць.
+
+### Перевірка і ручна робота зі станом
+
+Function App → `watch` → Invocations: у журналі `ПОДІЯ …` або `змін для групи 2.1 немає`.
 
 ```bash
 az storage blob download --account-name <storage> -c loe-state -n state.json -f state.json --auth-mode login
 az storage blob upload   --account-name <storage> -c loe-state -n state.json -f state.json --auth-mode login --overwrite
 ```
+
+Для цього вашому обліковому запису потрібна роль **Storage Blob Data Contributor** на storage
+(ключі доступу вимкнено). Ім'я storage — у виводі кроку «Інфраструктура» або в порталі.
 
 ## Локальний запуск
 
@@ -111,13 +152,16 @@ python check.py --now 02:30 # підмінити час (перевірка ти
 
 ## Надійність
 
-- **Мережеві збої** — 3 спроби з backoff; якщо всі впали, запуск падає з винятком і
-  стає червоним у Invocations; стан не змінюється, наступний запуск пробує знову.
+- **Мережеві збої** — 3 спроби з backoff; якщо всі впали, наступний запуск
+  пробує знову; у журналі Invocations видно `сайт недоступний: …`.
   Такі помилки навмисно не йдуть у Telegram, щоб не було спаму.
 - **Зміна формату `rawHtml`** — якщо дата або рядок 2.1 не парсяться, приходить одне попередження
   (`parse_alert`), а не мовчазна смерть сповіщень.
 - **Зміна ID пунктів меню** — скрипт сам знаходить Today/Tomorrow за назвою через повний список
   і записує нові ID у стан.
+- **Сайт заблокував бота** (HTTP 403/429/451) — одразу приходить одне попередження «🚫 Не можу отримати
+  графік», а коли доступ повернеться — «✅ Доступ до сайту LOE відновився». Інші збої (таймаути, 5xx)
+  дають попередження, лише якщо тривають понад 30 хв. На бан бот не повторює запити.
 - **Telegram недоступний** — стан не записується, тож повідомлення не губиться: наступний запуск
   надішле його ще раз.
 - **Два запуски одночасно** — таймер Azure виконується в одному екземплярі (blob-лок), стан не дублюється.

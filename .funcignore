@@ -1,0 +1,9 @@
+.git*
+.claude/
+.venv/
+__pycache__/
+local.settings.json
+state.json
+test_logic.py
+README.md
+CLAUDE.md

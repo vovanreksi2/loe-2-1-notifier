@@ -110,7 +110,7 @@ def load_items(state):
             break
         items[slot] = item
     if not healthy:
-        print("ID пунктів меню не збігаються — шукаю через повний список", file=sys.stderr)
+        log("ID пунктів меню не збігаються — шукаю через повний список")
         items = discover_items()
     state["item_ids"] = {slot: item["id"] for slot, item in items.items()}
     return items
@@ -170,23 +170,32 @@ def blank_state():
     }
 
 
-def load_state(path):
+def log(message):
+    """Azure Function підміняє на logging.info — print там до журналу не доходить."""
+    print(message)
+
+
+def state_from_json(text, origin="стан"):
     state = blank_state()
-    if path.exists():
-        try:
-            stored = json.loads(path.read_text(encoding="utf-8") or "{}")
-            if isinstance(stored, dict):
-                state.update(stored)
-        except json.JSONDecodeError:
-            print("{} пошкоджений — починаю з чистого стану".format(path), file=sys.stderr)
+    try:
+        stored = json.loads(text or "{}")
+        if isinstance(stored, dict):
+            state.update(stored)
+    except json.JSONDecodeError:
+        log("{} пошкоджений — починаю з чистого стану".format(origin))
     return state
 
 
+def state_to_json(state):
+    return json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+
+
+def load_state(path):
+    return state_from_json(path.read_text(encoding="utf-8") if path.exists() else "", str(path))
+
+
 def save_state(path, state):
-    path.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    path.write_text(state_to_json(state), encoding="utf-8")
 
 
 def parse_slots(items):
@@ -465,34 +474,12 @@ def selftest():
 # --------------------------------------------------------------------------- main
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Нотифікації про зміну графіка відключень для групи 2.1")
-    ap.add_argument("--dry-run", action="store_true", help="нічого не слати і не записувати стан")
-    ap.add_argument("--now", metavar="HH:MM", help="підмінити локальний час (тест тихої ночі)")
-    ap.add_argument("--status", action="store_true", help="показати поточний стан і що на сайті (нічого не слати й не писати)")
-    ap.add_argument("--selftest", action="store_true", help="прогнати парсер по архіву і вийти")
-    ap.add_argument("--state", default=str(Path(__file__).with_name("state.json")))
-    args = ap.parse_args()
+def step(state, items, now):
+    """Один прохід над уже завантаженими пунктами: оновлює state і повертає текст для Telegram або None.
 
-    if args.selftest:
-        return selftest()
-
-    now = datetime.now(KYIV)
-    if args.now:
-        hour, minute = (int(part) for part in args.now.split(":"))
-        now = now.replace(hour=hour, minute=minute)
+    Спільне для CLI (стан у файлі) і Azure Function (стан у blob). Нічого не шле і не зберігає.
+    """
     quiet = now.hour >= QUIET_START or now.hour < QUIET_END
-
-    state_path = Path(args.state)
-    state = load_state(state_path)
-    snapshot = json.dumps(state, ensure_ascii=False, sort_keys=True)
-
-    items = load_items(state)
-
-    if args.status:
-        print(status_report(state, items, now))
-        return 0
-
     found, parse_errors = parse_slots(items)
 
     events = detect_events(state, found)
@@ -519,7 +506,7 @@ def main():
     if quiet:
         state["pending"] = pending + events
         if events:
-            print(
+            log(
                 "тиха ніч ({:%H:%M}) — {} {} відкладено до {:02d}:00".format(
                     now, len(events), plural(len(events), "подію", "події", "подій"), QUIET_END
                 )
@@ -534,10 +521,10 @@ def main():
 
     heartbeat = now.strftime("%d.%m.%Y")
     if state.get("heartbeat") != heartbeat:
-        state["heartbeat"] = heartbeat  # тримає cron живим: ~1 коміт на добу
+        state["heartbeat"] = heartbeat  # ~1 запис на добу: у --status видно, що бот живий
 
     for event in events:
-        print(
+        log(
             "ПОДІЯ {} {}: {} -> {}".format(
                 event["kind"], event["date"], fmt_intervals(event["before"]), fmt_intervals(event["after"])
             )
@@ -547,7 +534,39 @@ def main():
             "{}: {}".format(date, fmt_intervals(state["schedules"][date].get("intervals")))
             for date in sorted(state["schedules"], key=date_key)
         )
-        print("змін для групи {} немає ({})".format(GROUP, current or "стан порожній"))
+        log("змін для групи {} немає ({})".format(GROUP, current or "стан порожній"))
+
+    return text
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Нотифікації про зміну графіка відключень для групи 2.1")
+    ap.add_argument("--dry-run", action="store_true", help="нічого не слати і не записувати стан")
+    ap.add_argument("--now", metavar="HH:MM", help="підмінити локальний час (тест тихої ночі)")
+    ap.add_argument("--status", action="store_true", help="показати поточний стан і що на сайті (нічого не слати й не писати)")
+    ap.add_argument("--selftest", action="store_true", help="прогнати парсер по архіву і вийти")
+    ap.add_argument("--state", default=str(Path(__file__).with_name("state.json")))
+    args = ap.parse_args()
+
+    if args.selftest:
+        return selftest()
+
+    now = datetime.now(KYIV)
+    if args.now:
+        hour, minute = (int(part) for part in args.now.split(":"))
+        now = now.replace(hour=hour, minute=minute)
+
+    state_path = Path(args.state)
+    state = load_state(state_path)
+    snapshot = json.dumps(state, ensure_ascii=False, sort_keys=True)
+
+    items = load_items(state)
+
+    if args.status:
+        print(status_report(state, items, now))
+        return 0
+
+    text = step(state, items, now)
 
     if text and args.dry_run:
         print("\n--- DRY RUN, повідомлення не надіслано ---")

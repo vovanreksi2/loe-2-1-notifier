@@ -178,5 +178,13 @@ check_that("тривалість з хвилинами", check.fmt_duration(330)
 check_that("лише хвилини", check.fmt_duration(30), "30 хв")
 check_that("сортування дат", check.date_key("01.01.2027") > check.date_key("31.12.2026"), True)
 
+print("\nstatus_report")
+live = {"today": {"id": 238, "rawHtml": html("15.12.2026", "Електроенергії немає з 16:00 до 20:30.")}, "tomorrow": {"id": 256, "rawHtml": ""}}
+report = check.status_report(state({"15.12.2026": {"intervals": [["16:00", "19:00"]], "asof": "x"}}), live, NOW)
+check_that("status показує розбіжність із сайтом", "відрізняється від сайту" in report, True)
+check_that("status показує порожній слот", "порожньо" in report, True)
+quiet_report = check.status_report(state({"15.12.2026": {"intervals": [["16:00", "20:30"]], "asof": "x"}}), live, NOW)
+check_that("status без змін -> повідомлення немає", "(нічого — змін немає)" in quiet_report, True)
+
 print("\n{}".format("УСЕ ЗЕЛЕНЕ" if not failures else "ПРОВАЛЕНО: {}".format(failures)))
 raise SystemExit(1 if failures else 0)

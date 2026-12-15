@@ -189,6 +189,54 @@ def save_state(path, state):
     )
 
 
+def parse_slots(items):
+    """-> ({дата -> графік}, [помилки]). Ключ — дата із заголовка, а не слот."""
+    found, errors = {}, []
+    for slot in ("today", "tomorrow"):
+        item = items.get(slot)
+        if item is None:
+            continue
+        try:
+            result = parse_schedule(item.get("rawHtml") or "")
+        except ParseError as exc:
+            errors.append("{}: {}".format(slot, exc))
+            continue
+        if result is not None:
+            found.setdefault(result["date"], result)
+    return found, errors
+
+
+def status_report(state, items, now):
+    """Текст для --status: що зараз на сайті, що в стані, чи розходяться. Нічого не змінює."""
+    found, errors = parse_slots(items)
+    lines = ["Час (Київ): {:%d.%m.%Y %H:%M}{}".format(now, " — тиха ніч" if now.hour >= QUIET_START or now.hour < QUIET_END else "")]
+    lines.append("\nНа сайті зараз (група {}):".format(GROUP))
+    for slot in ("today", "tomorrow"):
+        item = items.get(slot) or {}
+        lines.append("  {:<8} id={:<4} {}".format(slot, item.get("id", "?"), "порожньо" if not (item.get("rawHtml") or "").strip() else ""))
+    for date in sorted(found, key=date_key):
+        lines.append("  {} (станом на {}): {}".format(date, found[date]["asof"] or "?", fmt_intervals(found[date]["intervals"])))
+    for err in errors:
+        lines.append("  ПОМИЛКА ПАРСИНГУ {}".format(err))
+    lines.append("\nЗбережений стан:")
+    for date in sorted(state["schedules"], key=date_key):
+        saved = state["schedules"][date]
+        mark = ""
+        if date in found and found[date]["intervals"] != saved.get("intervals"):
+            mark = "   <- відрізняється від сайту, буде подія"
+        lines.append("  {}: {}{}".format(date, fmt_intervals(saved.get("intervals")), mark))
+    for date in sorted(set(found) - set(state["schedules"]), key=date_key):
+        lines.append("  {}: —   <- ще не збережено, буде подія new".format(date))
+    pending = state.get("pending") or []
+    lines.append("\nheartbeat: {}   parse_alert: {}   відкладених подій: {}".format(
+        state.get("heartbeat"), state.get("parse_alert"), len(pending)))
+    lines.append("item_ids: {}".format(state.get("item_ids")))
+    events = detect_events(state, found)
+    text = compose(events, pending, now)
+    lines.append("\nПовідомлення, яке пішло б зараз:\n" + (text if text else "(нічого — змін немає)"))
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------- detection
 
 
@@ -426,6 +474,7 @@ def main():
     ap = argparse.ArgumentParser(description="Нотифікації про зміну графіка відключень для групи 2.1")
     ap.add_argument("--dry-run", action="store_true", help="нічого не слати і не записувати стан")
     ap.add_argument("--now", metavar="HH:MM", help="підмінити локальний час (тест тихої ночі)")
+    ap.add_argument("--status", action="store_true", help="показати поточний стан і що на сайті (нічого не слати й не писати)")
     ap.add_argument("--selftest", action="store_true", help="прогнати парсер по архіву і вийти")
     ap.add_argument("--state", default=str(Path(__file__).with_name("state.json")))
     args = ap.parse_args()
@@ -445,18 +494,11 @@ def main():
 
     items = load_items(state)
 
-    found, parse_errors = {}, []
-    for slot in ("today", "tomorrow"):
-        item = items.get(slot)
-        if item is None:
-            continue
-        try:
-            result = parse_schedule(item.get("rawHtml") or "")
-        except ParseError as exc:
-            parse_errors.append("{}: {}".format(slot, exc))
-            continue
-        if result is not None:
-            found.setdefault(result["date"], result)
+    if args.status:
+        print(status_report(state, items, now))
+        return 0
+
+    found, parse_errors = parse_slots(items)
 
     events = detect_events(state, found)
 

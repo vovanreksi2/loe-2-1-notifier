@@ -10,6 +10,7 @@ pip install tzdata          # лише Windows: у Python там немає ба
 python test_logic.py        # тести логіки, без мережі; виходить з кодом 1 при провалі
 python check.py --selftest  # парсер проти всього архіву LOE (~906 публікацій, ~4 МБ)
 python check.py --dry-run   # показати події й повідомлення, нічого не слати і не писати стан
+python check.py --status   # що зараз на сайті, що в стані, чи розходяться; нічого не шле й не пише
 python check.py --now 02:30 # підмінити локальний час (перевірка тихої ночі)
 python check.py --state /tmp/s.json   # інший файл стану
 

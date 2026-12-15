@@ -41,6 +41,7 @@ GROUP = "2.1"
 DEFAULT_IDS = {"today": 238, "tomorrow": 256}
 KYIV = kyiv_tz()
 QUIET_START, QUIET_END = 23, 7
+SLEEP_START, SLEEP_END = 1, 6  # у ці години сайт не опитуємо взагалі: вночі сповіщення не потрібні
 KEEP_DATES = 5
 UA = "loe-2-1-notifier"
 
@@ -535,8 +536,15 @@ def fetch_items(state, now):
     return items, fetch_ok(state)
 
 
+def is_asleep(now):
+    return SLEEP_START <= now.hour < SLEEP_END
+
+
 def run_once(state, now):
     """Повний прохід для бойового запуску: -> текст для Telegram або None. Стан оновлює на місці."""
+    if is_asleep(now):
+        log("{:%H:%M} — нічна пауза {:02d}:00–{:02d}:00, сайт не опитую".format(now, SLEEP_START, SLEEP_END))
+        return None
     items, notice = fetch_items(state, now)
     text = step(state, items, now) if items is not None else None
     return "\n\n".join(part for part in (notice, text) if part) or None

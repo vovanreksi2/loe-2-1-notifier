@@ -213,5 +213,15 @@ st = state()
 check_that("run_once при бані -> лише попередження", "заблокували" in (check.run_once(st, NOW) or ""), True)
 check.load_items = real_load
 
+print("\nнічна пауза 01:00–06:00")
+check.load_items = broken  # якби сайт опитувався, тут був би виняток/попередження
+for hhmm, want in [("00:59", False), ("01:00", True), ("05:59", True), ("06:00", False)]:
+    h, m = map(int, hhmm.split(":"))
+    check_that("{} пауза={}".format(hhmm, want), check.is_asleep(NOW.replace(hour=h, minute=m)), want)
+st = state()
+check_that("о 03:00 сайт не опитується і стан не змінюється",
+           (check.run_once(st, NOW.replace(hour=3)), st == state()), (None, True))
+check.load_items = real_load
+
 print("\n{}".format("УСЕ ЗЕЛЕНЕ" if not failures else "ПРОВАЛЕНО: {}".format(failures)))
 raise SystemExit(1 if failures else 0)

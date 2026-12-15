@@ -118,13 +118,13 @@ check_that(
 )
 
 print("\nпідписи днів")
-check_that("сьогодні", check.day_label("15.12.2026", NOW), "сьогодні, 15.12")
-check_that("завтра", check.day_label("16.12.2026", NOW), "завтра, 16.12")
-check_that("інша дата", check.day_label("18.12.2026", NOW), "18.12")
+check_that("сьогодні", check.rel_day("15.12.2026", NOW), "сьогодні")
+check_that("завтра", check.rel_day("16.12.2026", NOW), "завтра")
+check_that("інша дата", check.rel_day("18.12.2026", NOW), "")
 check_that(
     "завтра через межу місяця",
-    check.day_label("01.01.2027", datetime(2026, 12, 31, 20, 0, tzinfo=check.KYIV)),
-    "завтра, 01.01",
+    check.rel_day("01.01.2027", datetime(2026, 12, 31, 20, 0, tzinfo=check.KYIV)),
+    "завтра",
 )
 
 print("\nвідмінювання")
@@ -142,14 +142,14 @@ digest = check.compose(
     ],
     NOW,
 )
-check_that("дайджест зливає події однієї дати", digest.count("Сьогодні, 15.12"), 1)
-check_that("дайджест: підсумок від початкового стану", "<s>09:00–12:00</s>" in digest, True)
-check_that("дайджест має свіжий asof", "06:06" in digest, True)
+check_that("дайджест зливає події однієї дати", digest.count("<b>15.12.2026</b>"), 1)
+check_that("дайджест: підсумок від початкового стану", "<s>з 09:00 по 12:00</s>" in digest, True)
+check_that("дайджест має свіжий asof", "06:06 15.12.2026" in digest, True)
 single = check.compose([], [{"kind": "new", "date": "16.12.2026", "before": None, "after": [["08:00", "11:00"]], "asof": "20:08 15.12.2026"}], NOW)
-check_that("новий графік: дата в заголовку", "<b>Завтра, 16.12</b>" in single, True)
+check_that("новий графік: дата в заголовку", "<b>16.12.2026</b> · завтра" in single, True)
 check_that("новий графік: тривалість", "Без світла <b>3 год</b>" in single, True)
-check_that("asof сьогодні -> лише час", "<i>Станом на 20:08</i>" in single, True)
-check_that("asof з іншої дати -> з датою", check.fmt_asof("22:10 14.12.2026", NOW), "22:10, 14.12")
+check_that("asof повністю, як на картинці LOE", "Інформація станом на 20:08 15.12.2026" in single, True)
+check_that("картка групи", "<b>2.1</b>  Електроенергії немає" in single and "з 08:00 по 11:00" in single, True)
 check_that(
     "за ніч змінилося і повернулося -> нічого",
     check.compose([], [
@@ -167,10 +167,10 @@ check_that(
         [["06:00", "07:00"], ["16:00", "20:30"], ["23:00", "24:00"]],
     ),
     [
-        "🔴 <b>06:00–07:00</b>  <i>нове</i>",
-        "🟢 <s>09:00–12:00</s>  <i>скасовано</i>",
-        "🔴 <b>16:00–20:30</b>  <i>було 16:00–19:00</i>",
-        "🔴 23:00–24:00",
+        "🔴 <b>з 06:00 по 07:00</b>  <i>нове</i>",
+        "🟢 <s>з 09:00 по 12:00</s>  <i>скасовано</i>",
+        "🔴 <b>з 16:00 по 20:30</b>  <i>було 16:00–19:00</i>",
+        "🔴 з 23:00 по 24:00",
     ],
 )
 check_that("24:00 = 1440 хв", check.total_minutes([["23:00", "24:00"]]), 60)

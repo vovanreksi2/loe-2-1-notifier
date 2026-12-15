@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Тести логіки виявлення змін. Мережа не потрібна: python test_logic.py"""
+
+from datetime import datetime
+
+import check
+
+NOW = datetime(2026, 12, 15, 12, 0, tzinfo=check.KYIV)
+
+
+def html(date, line, asof="11:50"):
+    return (
+        "<div><p><b>Графік погодинних відключень на {d}</b></p>\n"
+        "<p><b>Інформація станом на {a} {d}</b></p>\n"
+        "<p>Група 1.1. Електроенергії немає з 09:30 до 12:00.</p>\n"
+        "<p>Група 2.1. {line}</p>\n"
+        "<p>Група 2.2. Електроенергія є.</p>\n</div>"
+    ).format(d=date, a=asof, line=line)
+
+
+def state(schedules=None, pending=None):
+    base = check.blank_state()
+    base["schedules"] = schedules or {}
+    base["pending"] = pending or []
+    return base
+
+
+failures = []
+
+
+def check_that(name, got, want):
+    if got == want:
+        print("  ok   {}".format(name))
+    else:
+        print("  FAIL {}\n       отримано: {!r}\n       очікувано: {!r}".format(name, got, want))
+        failures.append(name)
+
+
+print("парсинг")
+check_that(
+    "кілька інтервалів",
+    check.parse_schedule(html("15.12.2026", "Електроенергії немає з 16:00 до 19:00, з 23:00 до 24:00.")),
+    {"date": "15.12.2026", "asof": "11:50 15.12.2026", "intervals": [["16:00", "19:00"], ["23:00", "24:00"]]},
+)
+check_that(
+    "світло є -> порожній список",
+    check.parse_schedule(html("15.12.2026", "Електроенергія є."))["intervals"],
+    [],
+)
+check_that("порожній rawHtml -> None", check.parse_schedule(""), None)
+check_that(
+    "п'ять інтервалів",
+    len(
+        check.parse_schedule(
+            html(
+                "15.12.2026",
+                "Електроенергії немає з 01:00 до 04:30, з 08:00 до 09:00, з 11:00 до 11:30, "
+                "з 15:00 до 18:30, з 22:00 до 24:00.",
+            )
+        )["intervals"]
+    ),
+    5,
+)
+for broken, why in [
+    ("<p>Група 2.1. Щось новеньке.</p>", "незрозумілий рядок"),
+    ("<p><b>Графік погодинних відключень на 15.12.2026</b></p><p>Група 9.9. Електроенергія є.</p>", "немає 2.1"),
+]:
+    try:
+        check.parse_schedule(broken)
+        check_that("ParseError: " + why, "без винятку", "ParseError")
+    except check.ParseError:
+        check_that("ParseError: " + why, "ParseError", "ParseError")
+
+print("\nвиявлення змін")
+today = check.parse_schedule(html("15.12.2026", "Електроенергії немає з 16:00 до 19:00."))
+check_that(
+    "новий графік -> new",
+    [(e["kind"], e["date"]) for e in check.detect_events(state(), {today["date"]: today})],
+    [("new", "15.12.2026")],
+)
+check_that(
+    "ті самі години, новіший asof -> тиша",
+    check.detect_events(
+        state({"15.12.2026": {"intervals": [["16:00", "19:00"]], "asof": "05:05 15.12.2026"}}),
+        {today["date"]: today},
+    ),
+    [],
+)
+check_that(
+    "інші години -> changed",
+    [e["kind"] for e in check.detect_events(
+        state({"15.12.2026": {"intervals": [["09:00", "12:00"]], "asof": "05:05 15.12.2026"}}),
+        {today["date"]: today},
+    )],
+    ["changed"],
+)
+restored = check.parse_schedule(html("15.12.2026", "Електроенергія є."))
+check_that(
+    "відключення зникли -> restored",
+    [e["kind"] for e in check.detect_events(
+        state({"15.12.2026": {"intervals": [["16:00", "19:00"]], "asof": "05:05 15.12.2026"}}),
+        {restored["date"]: restored},
+    )],
+    ["restored"],
+)
+
+print("\nперехід через північ (головний сценарій дублювання)")
+tomorrow = check.parse_schedule(html("16.12.2026", "Електроенергії немає з 08:00 до 11:00."))
+seen = state()
+first = check.detect_events(seen, {tomorrow["date"]: tomorrow})
+check_that("увечері: графік на завтра -> new", [e["kind"] for e in first], ["new"])
+for event in first:  # застосовуємо так само, як main()
+    seen["schedules"][event["date"]] = {"intervals": event["after"], "asof": event["asof"]}
+check_that(
+    "наступного дня той самий графік уже в слоті Today -> тиша",
+    check.detect_events(seen, {tomorrow["date"]: tomorrow}),
+    [],
+)
+
+print("\nпідписи днів")
+check_that("сьогодні", check.day_label("15.12.2026", NOW), "сьогодні, 15.12")
+check_that("завтра", check.day_label("16.12.2026", NOW), "завтра, 16.12")
+check_that("інша дата", check.day_label("18.12.2026", NOW), "18.12")
+check_that(
+    "завтра через межу місяця",
+    check.day_label("01.01.2027", datetime(2026, 12, 31, 20, 0, tzinfo=check.KYIV)),
+    "завтра, 01.01",
+)
+
+print("\nвідмінювання")
+check_that("1 раз", check.plural(1, "раз", "рази", "разів"), "раз")
+check_that("2 рази", check.plural(2, "раз", "рази", "разів"), "рази")
+check_that("5 разів", check.plural(5, "раз", "рази", "разів"), "разів")
+check_that("11 разів", check.plural(11, "раз", "рази", "разів"), "разів")
+
+print("\nскладання повідомлень")
+digest = check.compose(
+    [],
+    [
+        {"kind": "changed", "date": "15.12.2026", "before": [["09:00", "12:00"]], "after": [["16:00", "19:00"]], "asof": "05:05 15.12.2026"},
+        {"kind": "restored", "date": "15.12.2026", "before": [["16:00", "19:00"]], "after": [], "asof": "06:06 15.12.2026"},
+    ],
+    NOW,
+)
+check_that("дайджест нумерує події", "1)" in digest and "2)" in digest, True)
+check_that("дайджест має свіжий asof", "06:06 15.12.2026" in digest, True)
+single = check.compose([], [{"kind": "new", "date": "16.12.2026", "before": None, "after": [["08:00", "11:00"]], "asof": "20:08 15.12.2026"}], NOW)
+check_that("одна подія — без нумерації", "1)" not in single, True)
+check_that("сортування дат", check.date_key("01.01.2027") > check.date_key("31.12.2026"), True)
+
+print("\n{}".format("УСЕ ЗЕЛЕНЕ" if not failures else "ПРОВАЛЕНО: {}".format(failures)))
+raise SystemExit(1 if failures else 0)

@@ -1,0 +1,44 @@
+name: LOE 2.1 watcher
+
+on:
+  schedule:
+    # кожні 5 хв; GitHub під навантаженням затримує cron, фактично ~10-20 хв
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# без цього два запуски можуть прочитати старий стан і продублювати сповіщення
+concurrency:
+  group: loe-watch
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Перевірити графік 2.1
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python check.py
+
+      - name: Зберегти стан
+        run: |
+          if [ -n "$(git status --porcelain state.json)" ]; then
+            git config user.name  'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add state.json
+            git commit -m "state: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            git push
+          else
+            echo "стан не змінився"
+          fi

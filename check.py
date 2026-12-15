@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+"""Стежить за графіком погодинних відключень Львівобленерго для групи 2.1.
+
+Шле повідомлення в Telegram лише тоді, коли реально змінилися години для 2.1.
+Перепублікації графіка без зміни 2.1 (а їх 4-13 на добу) ігноруються.
+"""
+
+import argparse
+import http.client
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta
+from html import unescape
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+for _stream in (sys.stdout, sys.stderr):  # консоль Windows інакше падає на кирилиці
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def kyiv_tz():
+    """На Ubuntu-раннері працює одразу; на Windows потрібен `pip install tzdata`."""
+    for key in ("Europe/Kyiv", "Europe/Kiev"):
+        try:
+            return ZoneInfo(key)
+        except ZoneInfoNotFoundError:
+            continue
+    raise SystemExit("немає бази часових зон — виконайте: pip install tzdata")
+
+
+API = "https://api.loe.lviv.ua/api"
+SITE = "https://poweron.loe.lviv.ua/"
+GROUP = "2.1"
+DEFAULT_IDS = {"today": 238, "tomorrow": 256}
+KYIV = kyiv_tz()
+QUIET_START, QUIET_END = 23, 7
+KEEP_DATES = 5
+UA = "loe-2-1-notifier"
+
+RE_DATE = re.compile(r"Графік\s+погодинних\s+відключень\s+на\s+(\d{2}\.\d{2}\.\d{4})")
+RE_ASOF = re.compile(r"Інформація\s+станом\s+на\s+(\d{2}:\d{2}\s+\d{2}\.\d{2}\.\d{4})")
+RE_GROUP = re.compile(r"Група\s+" + re.escape(GROUP) + r"\.([^\n]*)")
+RE_IVAL = re.compile(r"з\s+(\d{2}:\d{2})\s+до\s+(\d{2}:\d{2})")
+RE_HAS_POWER = re.compile(r"Електроенергія\s+є")
+
+
+class ParseError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- net
+
+
+def fetch_json(url, retries=3):
+    last = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        # OSError покриває URLError/HTTPError/обриви з'єднання, HTTPException — IncompleteRead
+        except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
+            last = exc
+            if attempt < retries - 1:
+                time.sleep(2**attempt)
+    raise RuntimeError("не вдалося отримати {}: {}".format(url, last))
+
+
+def menu_members(data):
+    if isinstance(data, dict) and "hydra:member" in data:
+        return data["hydra:member"]
+    return data
+
+
+def discover_items():
+    """Запасний шлях: знайти пункти Today/Tomorrow у важкому ендпоінті (4+ МБ)."""
+    for menu in menu_members(fetch_json(API + "/menus?type=photo-grafic")):
+        if menu.get("type") != "photo-grafic":
+            continue
+        found = {}
+        for item in menu.get("menuItems") or []:
+            slot = (item.get("name") or "").strip().lower()
+            if slot in DEFAULT_IDS:
+                found[slot] = item
+        if found:
+            return found
+    raise RuntimeError("у menus?type=photo-grafic немає пунктів Today/Tomorrow")
+
+
+def load_items(state):
+    """Тягне обидва слоти за збереженими ID, із самовідновленням при розбіжності."""
+    ids = dict(DEFAULT_IDS)
+    ids.update(state.get("item_ids") or {})
+    items, healthy = {}, True
+    for slot, item_id in ids.items():
+        try:
+            item = fetch_json("{}/menu_items/{}".format(API, item_id))
+        except RuntimeError:
+            healthy = False
+            break
+        if (item.get("name") or "").strip().lower() != slot:
+            healthy = False
+            break
+        items[slot] = item
+    if not healthy:
+        print("ID пунктів меню не збігаються — шукаю через повний список", file=sys.stderr)
+        items = discover_items()
+    state["item_ids"] = {slot: item["id"] for slot, item in items.items()}
+    return items
+
+
+# ------------------------------------------------------------------------ parsing
+
+
+def html_to_text(html):
+    text = unescape(re.sub(r"<[^>]+>", "\n", html or ""))
+    text = text.replace(" ", " ")
+    text = re.sub(r"[ \t]+", " ", text)
+    return "\n".join(line.strip() for line in text.split("\n") if line.strip())
+
+
+def parse_schedule(raw_html):
+    """-> {"date", "asof", "intervals"} або None, якщо даних ще немає."""
+    text = html_to_text(raw_html)
+    if not text:
+        return None
+    m_date = RE_DATE.search(text)
+    m_group = RE_GROUP.search(text)
+    if not m_date:
+        raise ParseError("не знайдено дату графіка")
+    if not m_group:
+        raise ParseError("не знайдено рядок групи " + GROUP)
+    body = m_group.group(1)
+    if RE_HAS_POWER.search(body):
+        intervals = []
+    else:
+        intervals = [list(pair) for pair in RE_IVAL.findall(body)]
+        if not intervals:
+            raise ParseError("незрозумілий рядок групи {}: {!r}".format(GROUP, body.strip()))
+    m_asof = RE_ASOF.search(text)
+    return {
+        "date": m_date.group(1),
+        "asof": re.sub(r"\s+", " ", m_asof.group(1)) if m_asof else "",
+        "intervals": intervals,
+    }
+
+
+def date_key(dmy):
+    day, month, year = dmy.split(".")
+    return year, month, day
+
+
+# -------------------------------------------------------------------------- state
+
+
+def blank_state():
+    return {
+        "schedules": {},
+        "pending": [],
+        "item_ids": dict(DEFAULT_IDS),
+        "heartbeat": "",
+        "parse_alert": False,
+    }
+
+
+def load_state(path):
+    state = blank_state()
+    if path.exists():
+        try:
+            stored = json.loads(path.read_text(encoding="utf-8") or "{}")
+            if isinstance(stored, dict):
+                state.update(stored)
+        except json.JSONDecodeError:
+            print("{} пошкоджений — починаю з чистого стану".format(path), file=sys.stderr)
+    return state
+
+
+def save_state(path, state):
+    path.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+# ---------------------------------------------------------------------- detection
+
+
+def detect_events(state, found):
+    """found: {дата -> розпарсений графік}. Стан не мутує."""
+    events = []
+    for date in sorted(found, key=date_key):
+        current = found[date]
+        previous = state["schedules"].get(date)
+        if previous is None:
+            kind, before = "new", None
+        elif previous.get("intervals") != current["intervals"]:
+            kind = "restored" if not current["intervals"] else "changed"
+            before = previous.get("intervals")
+        else:
+            continue  # ті самі години — перепублікацію ігноруємо
+        events.append(
+            {
+                "kind": kind,
+                "date": date,
+                "before": before,
+                "after": current["intervals"],
+                "asof": current["asof"],
+            }
+        )
+    return events
+
+
+# ------------------------------------------------------------------------ messages
+
+
+def plural(n, one, few, many):
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
+def fmt_intervals(intervals):
+    if intervals is None:
+        return "—"
+    if not intervals:
+        return "відключень немає"
+    return ", ".join("{}–{}".format(start, end) for start, end in intervals)
+
+
+def day_label(date, now):
+    short = date[:5]
+    if date == now.strftime("%d.%m.%Y"):
+        return "сьогодні, " + short
+    if date == (now + timedelta(days=1)).strftime("%d.%m.%Y"):
+        return "завтра, " + short
+    return short
+
+
+def event_block(event, now):
+    day = day_label(event["date"], now)
+    if event["kind"] == "new":
+        return "🆕 <b>З'явився графік 2.1 — {}</b>\n{}".format(day, fmt_intervals(event["after"]))
+    if event["kind"] == "restored":
+        return "✅ <b>Відключень для 2.1 більше немає — {}</b>\nБуло: {}".format(
+            day, fmt_intervals(event["before"])
+        )
+    return "⚡ <b>Графік 2.1 змінився — {}</b>\nБуло:  {}\nСтало: <b>{}</b>".format(
+        day, fmt_intervals(event["before"]), fmt_intervals(event["after"])
+    )
+
+
+def compose(events, pending, now):
+    parts = []
+    if len(pending) == 1:
+        parts.append("🌙 <b>За час нічної тиші:</b>")
+        parts.append(event_block(pending[0], now))
+    elif pending:
+        parts.append(
+            "🌙 <b>За час нічної тиші графік 2.1 змінювався {} {}:</b>".format(
+                len(pending), plural(len(pending), "раз", "рази", "разів")
+            )
+        )
+        for i, event in enumerate(pending, 1):
+            parts.append("{}) {}".format(i, event_block(event, now)))
+    for event in events:
+        parts.append(event_block(event, now))
+    asof = next((e["asof"] for e in reversed(pending + events) if e.get("asof")), "")
+    parts.append("<i>Станом на {}</i>\n{}".format(asof, SITE) if asof else SITE)
+    return "\n\n".join(parts)
+
+
+def send_telegram(text, token, chat_id, silent=False):
+    payload = json.dumps(
+        {
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+            "disable_notification": silent,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.telegram.org/bot{}/sendMessage".format(token),
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": UA},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    if not body.get("ok"):
+        raise RuntimeError("Telegram відмовив: {}".format(body))
+
+
+# ----------------------------------------------------------------------- selftest
+
+
+def selftest():
+    """Перевіряє парсер на всьому архіві публікацій."""
+    menu = next(m for m in menu_members(fetch_json(API + "/menus?type=photo-grafic")) if m.get("type") == "photo-grafic")
+    archive = next(i for i in menu["menuItems"] if (i.get("name") or "").strip().lower() == "arhiv")
+    entries = archive.get("children") or []
+
+    parsed, empty, failed, by_date = 0, 0, [], {}
+    for entry in entries:
+        try:
+            result = parse_schedule(entry.get("rawHtml") or "")
+        except ParseError as exc:
+            failed.append((entry.get("name"), str(exc)))
+            continue
+        if result is None:
+            empty += 1
+            continue
+        parsed += 1
+        by_date.setdefault(result["date"], []).append(result["intervals"])
+
+    print("записів в архіві: {}".format(len(entries)))
+    print("розпарсено: {} | порожніх (даних не було): {} | помилок: {}".format(parsed, empty, len(failed)))
+    for name, why in failed[:10]:
+        print("  ПОМИЛКА {}: {}".format(name, why))
+
+    print("\nдата         публікацій  станів 2.1")
+    for date in sorted(by_date, key=date_key)[-8:]:
+        uniq = []
+        for intervals in by_date[date]:
+            if not uniq or uniq[-1] != intervals:
+                uniq.append(intervals)
+        print(
+            "{}   {:>7}      {}   {}".format(
+                date, len(by_date[date]), len(uniq), " → ".join(fmt_intervals(i) for i in uniq)
+            )
+        )
+    return 1 if failed else 0
+
+
+# --------------------------------------------------------------------------- main
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Нотифікації про зміну графіка відключень для групи 2.1")
+    ap.add_argument("--dry-run", action="store_true", help="нічого не слати і не записувати стан")
+    ap.add_argument("--now", metavar="HH:MM", help="підмінити локальний час (тест тихої ночі)")
+    ap.add_argument("--selftest", action="store_true", help="прогнати парсер по архіву і вийти")
+    ap.add_argument("--state", default=str(Path(__file__).with_name("state.json")))
+    args = ap.parse_args()
+
+    if args.selftest:
+        return selftest()
+
+    now = datetime.now(KYIV)
+    if args.now:
+        hour, minute = (int(part) for part in args.now.split(":"))
+        now = now.replace(hour=hour, minute=minute)
+    quiet = now.hour >= QUIET_START or now.hour < QUIET_END
+
+    state_path = Path(args.state)
+    state = load_state(state_path)
+    snapshot = json.dumps(state, ensure_ascii=False, sort_keys=True)
+
+    items = load_items(state)
+
+    found, parse_errors = {}, []
+    for slot in ("today", "tomorrow"):
+        item = items.get(slot)
+        if item is None:
+            continue
+        try:
+            result = parse_schedule(item.get("rawHtml") or "")
+        except ParseError as exc:
+            parse_errors.append("{}: {}".format(slot, exc))
+            continue
+        if result is not None:
+            found.setdefault(result["date"], result)
+
+    events = detect_events(state, found)
+
+    # записуємо лише коли години змінилися, щоб перепублікації не плодили комітів
+    for event in events:
+        state["schedules"][event["date"]] = {"intervals": event["after"], "asof": event["asof"]}
+    for date in sorted(state["schedules"], key=date_key)[:-KEEP_DATES]:
+        del state["schedules"][date]
+
+    # контроль формату: попереджаємо один раз, поки не полагодиться
+    alert = None
+    if parse_errors:
+        if not state.get("parse_alert"):
+            alert = "⚠️ <b>Не вдалося прочитати графік</b>\n{}\n\nМожливо, LOE змінив формат. Перевірте вручну:\n{}".format(
+                "\n".join(parse_errors), SITE
+            )
+            state["parse_alert"] = True
+    elif found:
+        state["parse_alert"] = False
+
+    pending = list(state.get("pending") or [])
+    text = None
+    if quiet:
+        state["pending"] = pending + events
+        if events:
+            print(
+                "тиха ніч ({:%H:%M}) — {} {} відкладено до {:02d}:00".format(
+                    now, len(events), plural(len(events), "подію", "події", "подій"), QUIET_END
+                )
+            )
+    else:
+        if events or pending:
+            text = compose(events, pending, now)
+        state["pending"] = []
+
+    if alert:
+        text = alert + "\n\n" + text if text else alert
+
+    heartbeat = now.strftime("%d.%m.%Y")
+    if state.get("heartbeat") != heartbeat:
+        state["heartbeat"] = heartbeat  # тримає cron живим: ~1 коміт на добу
+
+    for event in events:
+        print(
+            "ПОДІЯ {} {}: {} -> {}".format(
+                event["kind"], event["date"], fmt_intervals(event["before"]), fmt_intervals(event["after"])
+            )
+        )
+    if not events and not parse_errors:
+        current = ", ".join(
+            "{}: {}".format(date, fmt_intervals(state["schedules"][date].get("intervals")))
+            for date in sorted(state["schedules"], key=date_key)
+        )
+        print("змін для групи {} немає ({})".format(GROUP, current or "стан порожній"))
+
+    if text and args.dry_run:
+        print("\n--- DRY RUN, повідомлення не надіслано ---")
+        print(text)
+    elif text:
+        token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+        if not token or not chat_id:
+            print("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID не задані", file=sys.stderr)
+            return 1
+        send_telegram(text, token, chat_id)
+        print("надіслано в Telegram ({} символів)".format(len(text)))
+
+    if args.dry_run:
+        print("DRY RUN: стан не збережено")
+    elif json.dumps(state, ensure_ascii=False, sort_keys=True) != snapshot:
+        save_state(state_path, state)
+        print("стан оновлено: {}".format(state_path))
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

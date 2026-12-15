@@ -142,10 +142,40 @@ digest = check.compose(
     ],
     NOW,
 )
-check_that("дайджест нумерує події", "1)" in digest and "2)" in digest, True)
-check_that("дайджест має свіжий asof", "06:06 15.12.2026" in digest, True)
+check_that("дайджест зливає події однієї дати", digest.count("Сьогодні, 15.12"), 1)
+check_that("дайджест: підсумок від початкового стану", "<s>09:00–12:00</s>" in digest, True)
+check_that("дайджест має свіжий asof", "06:06" in digest, True)
 single = check.compose([], [{"kind": "new", "date": "16.12.2026", "before": None, "after": [["08:00", "11:00"]], "asof": "20:08 15.12.2026"}], NOW)
-check_that("одна подія — без нумерації", "1)" not in single, True)
+check_that("новий графік: дата в заголовку", "<b>Завтра, 16.12</b>" in single, True)
+check_that("новий графік: тривалість", "Без світла <b>3 год</b>" in single, True)
+check_that("asof сьогодні -> лише час", "<i>Станом на 20:08</i>" in single, True)
+check_that("asof з іншої дати -> з датою", check.fmt_asof("22:10 14.12.2026", NOW), "22:10, 14.12")
+check_that(
+    "за ніч змінилося і повернулося -> нічого",
+    check.compose([], [
+        {"kind": "changed", "date": "15.12.2026", "before": [["09:00", "12:00"]], "after": [["16:00", "19:00"]], "asof": "01:00 15.12.2026"},
+        {"kind": "changed", "date": "15.12.2026", "before": [["16:00", "19:00"]], "after": [["09:00", "12:00"]], "asof": "02:00 15.12.2026"},
+    ], NOW),
+    None,
+)
+
+print("\nпозначки змін")
+check_that(
+    "без змін / подовжено / нове / скасовано",
+    check.diff_lines(
+        [["09:00", "12:00"], ["16:00", "19:00"], ["23:00", "24:00"]],
+        [["06:00", "07:00"], ["16:00", "20:30"], ["23:00", "24:00"]],
+    ),
+    [
+        "🔴 <b>06:00–07:00</b>  <i>нове</i>",
+        "🟢 <s>09:00–12:00</s>  <i>скасовано</i>",
+        "🔴 <b>16:00–20:30</b>  <i>було 16:00–19:00</i>",
+        "🔴 23:00–24:00",
+    ],
+)
+check_that("24:00 = 1440 хв", check.total_minutes([["23:00", "24:00"]]), 60)
+check_that("тривалість з хвилинами", check.fmt_duration(330), "5 год 30 хв")
+check_that("лише хвилини", check.fmt_duration(30), "30 хв")
 check_that("сортування дат", check.date_key("01.01.2027") > check.date_key("31.12.2026"), True)
 
 print("\n{}".format("УСЕ ЗЕЛЕНЕ" if not failures else "ПРОВАЛЕНО: {}".format(failures)))

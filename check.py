@@ -189,6 +189,54 @@ def save_state(path, state):
     )
 
 
+def parse_slots(items):
+    """-> ({дата -> графік}, [помилки]). Ключ — дата із заголовка, а не слот."""
+    found, errors = {}, []
+    for slot in ("today", "tomorrow"):
+        item = items.get(slot)
+        if item is None:
+            continue
+        try:
+            result = parse_schedule(item.get("rawHtml") or "")
+        except ParseError as exc:
+            errors.append("{}: {}".format(slot, exc))
+            continue
+        if result is not None:
+            found.setdefault(result["date"], result)
+    return found, errors
+
+
+def status_report(state, items, now):
+    """Текст для --status: що зараз на сайті, що в стані, чи розходяться. Нічого не змінює."""
+    found, errors = parse_slots(items)
+    lines = ["Час (Київ): {:%d.%m.%Y %H:%M}{}".format(now, " — тиха ніч" if now.hour >= QUIET_START or now.hour < QUIET_END else "")]
+    lines.append("\nНа сайті зараз (група {}):".format(GROUP))
+    for slot in ("today", "tomorrow"):
+        item = items.get(slot) or {}
+        lines.append("  {:<8} id={:<4} {}".format(slot, item.get("id", "?"), "порожньо" if not (item.get("rawHtml") or "").strip() else ""))
+    for date in sorted(found, key=date_key):
+        lines.append("  {} (станом на {}): {}".format(date, found[date]["asof"] or "?", fmt_intervals(found[date]["intervals"])))
+    for err in errors:
+        lines.append("  ПОМИЛКА ПАРСИНГУ {}".format(err))
+    lines.append("\nЗбережений стан:")
+    for date in sorted(state["schedules"], key=date_key):
+        saved = state["schedules"][date]
+        mark = ""
+        if date in found and found[date]["intervals"] != saved.get("intervals"):
+            mark = "   <- відрізняється від сайту, буде подія"
+        lines.append("  {}: {}{}".format(date, fmt_intervals(saved.get("intervals")), mark))
+    for date in sorted(set(found) - set(state["schedules"]), key=date_key):
+        lines.append("  {}: —   <- ще не збережено, буде подія new".format(date))
+    pending = state.get("pending") or []
+    lines.append("\nheartbeat: {}   parse_alert: {}   відкладених подій: {}".format(
+        state.get("heartbeat"), state.get("parse_alert"), len(pending)))
+    lines.append("item_ids: {}".format(state.get("item_ids")))
+    events = detect_events(state, found)
+    text = compose(events, pending, now)
+    lines.append("\nПовідомлення, яке пішло б зараз:\n" + (text if text else "(нічого — змін немає)"))
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------- detection
 
 
@@ -236,45 +284,119 @@ def fmt_intervals(intervals):
     return ", ".join("{}–{}".format(start, end) for start, end in intervals)
 
 
-def day_label(date, now):
-    short = date[:5]
+def to_minutes(hhmm):
+    hours, minutes = hhmm.split(":")
+    return int(hours) * 60 + int(minutes)  # "24:00" -> 1440, так і має бути
+
+
+def total_minutes(intervals):
+    return sum(to_minutes(end) - to_minutes(start) for start, end in intervals or [])
+
+
+def fmt_duration(minutes):
+    hours, rest = divmod(minutes, 60)
+    if not rest:
+        return "{} год".format(hours)
+    if not hours:
+        return "{} хв".format(rest)
+    return "{} год {} хв".format(hours, rest)
+
+
+def rel_day(date, now):
     if date == now.strftime("%d.%m.%Y"):
-        return "сьогодні, " + short
+        return "сьогодні"
     if date == (now + timedelta(days=1)).strftime("%d.%m.%Y"):
-        return "завтра, " + short
-    return short
+        return "завтра"
+    return ""
+
+
+def span(ival):
+    return "з {} по {}".format(*ival)  # так само, як на картинці LOE
+
+
+def overlaps(a, b):
+    return to_minutes(a[0]) < to_minutes(b[1]) and to_minutes(b[0]) < to_minutes(a[1])
+
+
+def diff_lines(before, after):
+    """Рядки інтервалів із позначками, що саме змінилося відносно before."""
+    before, after = before or [], after or []
+    removed = [ival for ival in before if ival not in after]
+    consumed = []
+    rows = []  # (початок у хвилинах, рядок)
+    for ival in after:
+        if ival in before:
+            rows.append((to_minutes(ival[0]), "🔴 " + span(ival)))
+            continue
+        was = [old for old in removed if overlaps(old, ival)]
+        consumed.extend(was)
+        note = "було " + fmt_intervals(was) if was else "нове"
+        rows.append((to_minutes(ival[0]), "🔴 <b>{}</b>  <i>{}</i>".format(span(ival), note)))
+    for ival in removed:
+        if ival not in consumed:
+            rows.append((to_minutes(ival[0]), "🟢 <s>{}</s>  <i>скасовано</i>".format(span(ival))))
+    return [row for _, row in sorted(rows, key=lambda r: r[0])]
 
 
 def event_block(event, now):
-    day = day_label(event["date"], now)
-    if event["kind"] == "new":
-        return "🆕 <b>З'явився графік 2.1 — {}</b>\n{}".format(day, fmt_intervals(event["after"]))
-    if event["kind"] == "restored":
-        return "✅ <b>Відключень для 2.1 більше немає — {}</b>\nБуло: {}".format(
-            day, fmt_intervals(event["before"])
-        )
-    return "⚡ <b>Графік 2.1 змінився — {}</b>\nБуло:  {}\nСтало: <b>{}</b>".format(
-        day, fmt_intervals(event["before"]), fmt_intervals(event["after"])
-    )
+    """Картка групи в стилі картинки LOE: дата, «2.1 · Електроенергії немає», рядки «з … по …»."""
+    kind, before, after = event["kind"], event.get("before"), event["after"]
+    rel = rel_day(event["date"], now)
+    head = "<b>{}</b>".format(event["date"]) + (" · " + rel if rel else "")
+    if kind == "new":
+        head = "🗓 " + head
+    elif kind == "restored":
+        head = "✅ " + head + " · відключення скасовано"
+    else:
+        head = "🔄 " + head + " · графік змінився"
+
+    if not after:
+        rows = ["<b>{}</b>  Електроенергія є".format(GROUP)]
+        if before:
+            rows += [""] + ["<s>{}</s>".format(span(i)) for i in before]
+        return "{}\n<blockquote>{}</blockquote>".format(head, "\n".join(rows))
+
+    lines = diff_lines(before, after) if kind == "changed" else ["🔴 " + span(i) for i in after]
+    total = "Без світла <b>{}</b>".format(fmt_duration(total_minutes(after)))
+    if kind == "changed" and total_minutes(before) != total_minutes(after):
+        total += "  <i>(було {})</i>".format(fmt_duration(total_minutes(before)))
+    card = ["<b>{}</b>  Електроенергії немає".format(GROUP), ""] + lines + ["", total]
+    return "{}\n<blockquote>{}</blockquote>".format(head, "\n".join(card))
+
+
+def merge_events(events):
+    """Кілька подій на одну дату (нічний дайджест) -> одна: що було до і що стало зараз."""
+    merged = {}
+    for event in events:
+        if event["date"] in merged:
+            first = merged[event["date"]]
+            event = dict(event, before=first["before"], kind=first["kind"] if first["kind"] == "new" else event["kind"])
+        merged[event["date"]] = event
+    result = []
+    for date in sorted(merged, key=date_key):
+        event = merged[date]
+        if event["kind"] != "new":
+            if event["before"] == event["after"]:
+                continue  # за ніч змінилося й повернулося назад — повідомляти нема про що
+            event = dict(event, kind="restored" if not event["after"] else "changed")
+        result.append(event)
+    return result
 
 
 def compose(events, pending, now):
+    """-> текст повідомлення або None, якщо після злиття подій лишилося нічого."""
+    shown = merge_events(pending + events)
+    if not shown:
+        return None
     parts = []
-    if len(pending) == 1:
-        parts.append("🌙 <b>За час нічної тиші:</b>")
-        parts.append(event_block(pending[0], now))
-    elif pending:
-        parts.append(
-            "🌙 <b>За час нічної тиші графік 2.1 змінювався {} {}:</b>".format(
-                len(pending), plural(len(pending), "раз", "рази", "разів")
-            )
-        )
-        for i, event in enumerate(pending, 1):
-            parts.append("{}) {}".format(i, event_block(event, now)))
-    for event in events:
-        parts.append(event_block(event, now))
+    if pending:
+        parts.append("🌙 <i>Поки була нічна тиша:</i>")
+    parts.extend(event_block(event, now) for event in shown)
     asof = next((e["asof"] for e in reversed(pending + events) if e.get("asof")), "")
-    parts.append("<i>Станом на {}</i>\n{}".format(asof, SITE) if asof else SITE)
+    footer = '<a href="{}">poweron.loe.lviv.ua</a>'.format(SITE)
+    if asof:
+        footer = "<i>Інформація станом на {}</i>\n{}".format(asof, footer)
+    parts.append(footer)
     return "\n\n".join(parts)
 
 
@@ -347,6 +469,7 @@ def main():
     ap = argparse.ArgumentParser(description="Нотифікації про зміну графіка відключень для групи 2.1")
     ap.add_argument("--dry-run", action="store_true", help="нічого не слати і не записувати стан")
     ap.add_argument("--now", metavar="HH:MM", help="підмінити локальний час (тест тихої ночі)")
+    ap.add_argument("--status", action="store_true", help="показати поточний стан і що на сайті (нічого не слати й не писати)")
     ap.add_argument("--selftest", action="store_true", help="прогнати парсер по архіву і вийти")
     ap.add_argument("--state", default=str(Path(__file__).with_name("state.json")))
     args = ap.parse_args()
@@ -366,18 +489,11 @@ def main():
 
     items = load_items(state)
 
-    found, parse_errors = {}, []
-    for slot in ("today", "tomorrow"):
-        item = items.get(slot)
-        if item is None:
-            continue
-        try:
-            result = parse_schedule(item.get("rawHtml") or "")
-        except ParseError as exc:
-            parse_errors.append("{}: {}".format(slot, exc))
-            continue
-        if result is not None:
-            found.setdefault(result["date"], result)
+    if args.status:
+        print(status_report(state, items, now))
+        return 0
+
+    found, parse_errors = parse_slots(items)
 
     events = detect_events(state, found)
 

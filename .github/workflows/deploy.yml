@@ -52,18 +52,23 @@ jobs:
           SCHEDULE: ${{ vars.CHECK_SCHEDULE || '0 */5 * * * *' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
         run: |
           test -n "$RG" || { echo "::error::задайте змінну репозиторію AZURE_RESOURCE_GROUP"; exit 1; }
-          app=$(az deployment group create \
+          out=$(az deployment group create \
             --resource-group "$RG" \
             --name "loe-${GITHUB_RUN_ID}" \
             --template-file infra/main.bicep \
             --parameters checkSchedule="$SCHEDULE" \
                          telegramBotToken="$TELEGRAM_BOT_TOKEN" \
                          telegramChatId="$TELEGRAM_CHAT_ID" \
-            --query properties.outputs.functionAppName.value -o tsv)
+                         telegramWebhookSecret="$TELEGRAM_WEBHOOK_SECRET" \
+            --query properties.outputs -o json)
+          app=$(jq -r .functionAppName.value <<<"$out")
+          host=$(jq -r .functionAppHost.value <<<"$out")
           echo "app=$app" >> "$GITHUB_OUTPUT"
-          echo "Function App: $app"
+          echo "host=$host" >> "$GITHUB_OUTPUT"
+          echo "Function App: $app ($host)"
 
       - name: Пакет функції
         run: |
@@ -76,3 +81,23 @@ jobs:
           package: dist
           sku: flexconsumption
           remote-build: true # залежності з requirements.txt ставить Azure
+
+      - name: Webhook Telegram для /status
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
+          HOST: ${{ steps.infra.outputs.host }}
+        run: |
+          if [ -z "$TELEGRAM_WEBHOOK_SECRET" ]; then
+            echo "::notice::секрет TELEGRAM_WEBHOOK_SECRET не задано — команда /status вимкнена"
+            exit 0
+          fi
+          api="https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}"
+          curl -fsS "$api/setWebhook" \
+            --data-urlencode "url=https://${HOST}/api/telegram" \
+            --data-urlencode "secret_token=${TELEGRAM_WEBHOOK_SECRET}" \
+            --data-urlencode 'allowed_updates=["message"]'
+          echo
+          curl -fsS "$api/setMyCommands" \
+            --data-urlencode 'commands=[{"command":"status","description":"Графік на сьогодні й завтра"}]'
+          echo

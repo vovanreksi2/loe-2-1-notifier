@@ -23,6 +23,10 @@ param telegramBotToken string
 @description('chat_id, куди слати сповіщення.')
 param telegramChatId string
 
+@secure()
+@description('Секрет webhook Telegram (secret_token у setWebhook): A-Z, a-z, 0-9, _ і -. Порожній — /status вимкнено.')
+param telegramWebhookSecret string = ''
+
 var suffix = uniqueString(resourceGroup().id)
 var functionAppName = '${baseName}-func-${suffix}'
 var storageName = toLower(take('${baseName}st${suffix}', 24))
@@ -125,6 +129,7 @@ resource functionApp 'Microsoft.Web/sites@2024-04-01' = {
         { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: insights.properties.ConnectionString }
         { name: 'TELEGRAM_BOT_TOKEN', value: telegramBotToken }
         { name: 'TELEGRAM_CHAT_ID', value: telegramChatId }
+        { name: 'TELEGRAM_WEBHOOK_SECRET', value: telegramWebhookSecret }
         { name: 'CHECK_SCHEDULE', value: checkSchedule }
       ]
     }
@@ -143,4 +148,5 @@ resource blobOwner 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
 }
 
 output functionAppName string = functionApp.name
+output functionAppHost string = functionApp.properties.defaultHostName
 output storageAccountName string = storage.name

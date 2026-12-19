@@ -96,6 +96,19 @@ TELEGRAM_BOT_TOKEN=... TELEGRAM_CHAT_ID=... python check.py   # бойовий �
   запише стан, і лічильник збою губився б. `fetch_json()` ловить `OSError` **і** `http.client.HTTPException`: важкий ендпоінт реально
   віддає `IncompleteRead`.
 
+### HTTP: графік і /status
+
+Обидві функції читають той самий blob стану, що й таймер, і LOE не опитують.
+
+- `GET /api/schedule` (`AuthLevel.FUNCTION`, ключ у `?code=` або `x-functions-key`) → `current_schedule()`:
+  JSON із `today`/`tomorrow` (`date`, `published`, `intervals`, `asof`). `published: false` — графіка ще немає.
+- `POST /api/telegram` (`ANONYMOUS`) — webhook бота. Справжність перевіряє заголовок
+  `X-Telegram-Bot-Api-Secret-Token` проти app setting `TELEGRAM_WEBHOOK_SECRET`; порожній секрет → 403, /status вимкнено.
+  `handle_update()` відповідає лише на `/status` і лише з чату `TELEGRAM_CHAT_ID`; текст — `status_text()`,
+  у тому ж форматі, що й сповіщення.
+- `setWebhook` і `setMyCommands` викликає крок «Webhook Telegram для /status» у deploy.yml, якщо заданий
+  секрет репозиторію `TELEGRAM_WEBHOOK_SECRET` (лише A-Z, a-z, 0-9, `_`, `-`).
+
 ### Heartbeat
 
 `state["heartbeat"]` оновлюється раз на добу навіть без подій — у стані видно, що бот живий.
@@ -109,7 +122,7 @@ TELEGRAM_BOT_TOKEN=... TELEGRAM_CHAT_ID=... python check.py   # бойовий �
 ходить через managed identity (`AzureWebJobsStorage__accountName` + Storage Blob Data Owner), тому
 deploy-обліковці потрібен Owner на групу ресурсів — Contributor не може видати роль. Стан — blob `loe-state/state.json`
 у storage account `AzureWebJobsStorage`, через input/output binding, без SDK. Секрети
-`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` — у App settings.
+`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_WEBHOOK_SECRET` — у App settings.
 
 - Порядок у `watch()`: спершу надіслати, потім записати стан. Якщо Telegram упав — виняток, стан не
   записано, наступний запуск повторить. Не міняйте місцями: інакше повідомлення губиться.

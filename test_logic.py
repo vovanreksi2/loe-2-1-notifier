@@ -196,11 +196,45 @@ check_that("світло весь день у /status",
            "<b>СЬОГОДНІ</b>\n\n🟢 Світло буде весь день\n\n<b>ЗАВТРА</b>\n\n🟢 Світло буде весь день")
 def update_from(text, chat=42):
     return {"update_id": 1, "message": {"text": text, "chat": {"id": chat}}}
-check_that("/status зі свого чату", check.handle_update(update_from("/status"), "42", st_status, NOW) is not None, True)
-check_that("/status@бот у групі", check.handle_update(update_from("/status@svitlo21_bot"), "42", st_status, NOW) is not None, True)
-check_that("/status з чужого чату -> мовчимо", check.handle_update(update_from("/status", chat=7), "42", st_status, NOW), None)
-check_that("інший текст -> мовчимо", check.handle_update(update_from("привіт"), "42", st_status, NOW), None)
-check_that("оновлення без повідомлення -> мовчимо", check.handle_update({"update_id": 2}, "42", st_status, NOW), None)
+subs = ["42"]
+chat, reply, new = check.handle_update(update_from("/status", chat=7), subs, st_status, NOW)
+check_that("/status будь-кому", (chat, reply.startswith("<b>СЬОГОДНІ</b>"), new), ("7", True, None))
+chat, reply, new = check.handle_update(update_from("/start@svitlo21_bot", chat=7), subs, st_status, NOW)
+check_that("/start підписує і одразу показує графік", (chat, "Підписку оформлено" in reply, "<b>СЬОГОДНІ</b>" in reply, new), ("7", True, True, ["42", "7"]))
+check_that("/start повторно -> без змін", check.handle_update(update_from("/start"), subs, st_status, NOW)[2], None)
+chat, reply, new = check.handle_update(update_from("/stop"), subs, st_status, NOW)
+check_that("/stop відписує", (chat, "скасовано" in reply, new), ("42", True, []))
+check_that("/stop без підписки -> без змін", check.handle_update(update_from("/stop", chat=7), subs, st_status, NOW)[2], None)
+check_that("інший текст -> мовчимо", check.handle_update(update_from("привіт"), subs, st_status, NOW), (None, None, None))
+check_that("оновлення без повідомлення -> мовчимо", check.handle_update({"update_id": 2}, subs, st_status, NOW), (None, None, None))
+
+print("\nпідписники")
+check_that("немає файлу -> лише основний чат", check.subscribers_from_json("", "42"), ["42"])
+check_that("пошкоджений файл -> лише основний чат", check.subscribers_from_json("{oops", "42"), ["42"])
+check_that("туди й назад", check.subscribers_from_json(check.subscribers_to_json(["42", "7"]), "42"), ["42", "7"])
+check_that("основний чат відписався -> не повертаємо", check.subscribers_from_json(check.subscribers_to_json(["7"]), "42"), ["7"])
+
+import io, urllib.error
+real_send = check.send_telegram
+sent = []
+def fake_send(text, token, chat_id, silent=False):
+    if chat_id == "blocked":
+        raise urllib.error.HTTPError("u", 403, "Forbidden", {}, io.BytesIO(b'{"description":"bot was blocked by the user"}'))
+    if chat_id == "flaky":
+        raise urllib.error.HTTPError("u", 500, "err", {}, io.BytesIO(b"oops"))
+    if chat_id == "missing":
+        raise urllib.error.HTTPError("u", 400, "Bad", {}, io.BytesIO(b'{"description":"Bad Request: chat not found"}'))
+    sent.append(chat_id)
+check.send_telegram = fake_send
+check_that("розсилка: заблокував і видалений чат вибувають, збій не зупиняє інших",
+           check.send_many("t", "x", ["42", "blocked", "flaky", "missing", "7"]), (["42", "7"], ["blocked", "missing"]))
+try:
+    check.send_many("t", "x", ["flaky"])
+    nobody = False
+except RuntimeError:
+    nobody = True
+check_that("не доставлено нікому -> виняток (повторимо наступного разу)", nobody, True)
+check.send_telegram = real_send
 
 secret = check.webhook_secret("123:abc")
 check_that("секрет webhook стабільний і з токена", (secret == check.webhook_secret("123:abc"), secret == check.webhook_secret("123:abd")), (True, False))
@@ -239,6 +273,10 @@ def broken(_state):
 check.load_items = broken
 st = state()
 check_that("run_once при бані -> лише попередження", "заблокували" in (check.run_once(st, NOW) or ""), True)
+st = state()
+st["fetch_fail"] = None
+notice, text = check.run_parts(st, NOW)
+check_that("run_parts: попередження окремо від графіка (лише власнику)", ("заблокували" in (notice or ""), text), (True, None))
 check.load_items = real_load
 
 print("\nнічна пауза 01:00–06:00")

@@ -96,7 +96,7 @@ TELEGRAM_BOT_TOKEN=... TELEGRAM_CHAT_ID=... python check.py   # бойовий �
   запише стан, і лічильник збою губився б. `fetch_json()` ловить `OSError` **і** `http.client.HTTPException`: важкий ендпоінт реально
   віддає `IncompleteRead`.
 
-### HTTP: графік і /status
+### HTTP: графік і команди бота
 
 Обидві функції читають той самий blob стану, що й таймер, і LOE не опитують.
 
@@ -105,9 +105,18 @@ TELEGRAM_BOT_TOKEN=... TELEGRAM_CHAT_ID=... python check.py   # бойовий �
 - `POST /api/telegram` (`ANONYMOUS`) — webhook бота. Справжність перевіряє заголовок
   `X-Telegram-Bot-Api-Secret-Token` проти `webhook_secret(TELEGRAM_BOT_TOKEN)` (HMAC-SHA256 від токена): окремого
   секрету немає, зміна токена міняє й секрет — після неї перезапустіть деплой, щоб оновився webhook.
-  `handle_update()` відповідає лише на `/status` і лише з чату `TELEGRAM_CHAT_ID`; текст — `status_text()`,
-  у тому ж форматі, що й сповіщення.
-- `setWebhook` і `setMyCommands` викликає крок «Webhook Telegram для /status» у deploy.yml на кожному деплої.
+  `handle_update()` відкритий для всіх: `/start` підписує чат, `/stop` відписує, `/status` → `status_text()`
+  у тому ж форматі, що й сповіщення. Решту тексту ігнорує.
+- `setWebhook` і `setMyCommands` викликає крок «Webhook Telegram для команд» у deploy.yml на кожному деплої.
+
+### Підписники
+
+Список чатів — окремий blob `loe-state/subscribers.json` (`{"chats": [...]}`), не в `state.json`: стан пише таймер,
+підписників — webhook, і спільний blob вони перезаписували б один одному. Поки файлу немає, підписаний лише
+`TELEGRAM_CHAT_ID`. `run_parts()` розділяє службові попередження (збій сайту, зміна формату) і текст про графік:
+перші йдуть лише власнику (`TELEGRAM_CHAT_ID`, навіть якщо він відписався), другий — усім через `send_many()`.
+Хто заблокував бота (403) чи видалив чат (400 «chat not found»), випадає зі списку. Інші помилки лише в журнал,
+щоб один збійний чат не повторював розсилку всім; виняток (і повтор наступним запуском) — лише коли не доставлено нікому.
 
 ### Heartbeat
 

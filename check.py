@@ -41,6 +41,7 @@ GROUP = "2.1"
 DEFAULT_IDS = {"today": 238, "tomorrow": 256}
 KYIV = kyiv_tz()
 QUIET_START, QUIET_END = 23, 7
+SLEEP_START, SLEEP_END = 1, 6  # у ці години сайт не опитуємо взагалі: вночі сповіщення не потрібні
 KEEP_DATES = 5
 UA = "loe-2-1-notifier"
 
@@ -53,6 +54,18 @@ RE_HAS_POWER = re.compile(r"Електроенергія\s+є")
 
 class ParseError(Exception):
     pass
+
+
+class FetchError(RuntimeError):
+    """Сайт LOE не віддав дані. status — HTTP-код, якщо він був."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+BLOCK_CODES = (403, 429, 451)  # схоже на бан: шлемо попередження одразу
+OUTAGE_ALERT_MIN = 30  # інші збої (таймаути, 5xx) — лише якщо тривають довше
 
 
 # --------------------------------------------------------------------------- net
@@ -68,9 +81,11 @@ def fetch_json(url, retries=3):
         # OSError покриває URLError/HTTPError/обриви з'єднання, HTTPException — IncompleteRead
         except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
             last = exc
+            if getattr(exc, "code", None) in BLOCK_CODES:
+                break  # на бан повтори лише погіршують справу
             if attempt < retries - 1:
                 time.sleep(2**attempt)
-    raise RuntimeError("не вдалося отримати {}: {}".format(url, last))
+    raise FetchError("не вдалося отримати {}: {}".format(url, last), getattr(last, "code", None))
 
 
 def menu_members(data):
@@ -102,7 +117,9 @@ def load_items(state):
     for slot, item_id in ids.items():
         try:
             item = fetch_json("{}/menu_items/{}".format(API, item_id))
-        except RuntimeError:
+        except FetchError as exc:
+            if exc.status in BLOCK_CODES:
+                raise  # заблоковано — важкий ендпоінт теж не віддасть, а 4 МБ даремно
             healthy = False
             break
         if (item.get("name") or "").strip().lower() != slot:
@@ -110,7 +127,7 @@ def load_items(state):
             break
         items[slot] = item
     if not healthy:
-        print("ID пунктів меню не збігаються — шукаю через повний список", file=sys.stderr)
+        log("ID пунктів меню не збігаються — шукаю через повний список")
         items = discover_items()
     state["item_ids"] = {slot: item["id"] for slot, item in items.items()}
     return items
@@ -167,26 +184,36 @@ def blank_state():
         "item_ids": dict(DEFAULT_IDS),
         "heartbeat": "",
         "parse_alert": False,
+        "fetch_fail": None,  # {"since", "error", "alerted"}, поки сайт недоступний
     }
 
 
-def load_state(path):
+def log(message):
+    """Azure Function підміняє на logging.info — print там до журналу не доходить."""
+    print(message)
+
+
+def state_from_json(text, origin="стан"):
     state = blank_state()
-    if path.exists():
-        try:
-            stored = json.loads(path.read_text(encoding="utf-8") or "{}")
-            if isinstance(stored, dict):
-                state.update(stored)
-        except json.JSONDecodeError:
-            print("{} пошкоджений — починаю з чистого стану".format(path), file=sys.stderr)
+    try:
+        stored = json.loads(text or "{}")
+        if isinstance(stored, dict):
+            state.update(stored)
+    except json.JSONDecodeError:
+        log("{} пошкоджений — починаю з чистого стану".format(origin))
     return state
 
 
+def state_to_json(state):
+    return json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+
+
+def load_state(path):
+    return state_from_json(path.read_text(encoding="utf-8") if path.exists() else "", str(path))
+
+
 def save_state(path, state):
-    path.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    path.write_text(state_to_json(state), encoding="utf-8")
 
 
 def parse_slots(items):
@@ -465,34 +492,70 @@ def selftest():
 # --------------------------------------------------------------------------- main
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Нотифікації про зміну графіка відключень для групи 2.1")
-    ap.add_argument("--dry-run", action="store_true", help="нічого не слати і не записувати стан")
-    ap.add_argument("--now", metavar="HH:MM", help="підмінити локальний час (тест тихої ночі)")
-    ap.add_argument("--status", action="store_true", help="показати поточний стан і що на сайті (нічого не слати й не писати)")
-    ap.add_argument("--selftest", action="store_true", help="прогнати парсер по архіву і вийти")
-    ap.add_argument("--state", default=str(Path(__file__).with_name("state.json")))
-    args = ap.parse_args()
+def is_quiet(now):
+    return now.hour >= QUIET_START or now.hour < QUIET_END
 
-    if args.selftest:
-        return selftest()
 
-    now = datetime.now(KYIV)
-    if args.now:
-        hour, minute = (int(part) for part in args.now.split(":"))
-        now = now.replace(hour=hour, minute=minute)
-    quiet = now.hour >= QUIET_START or now.hour < QUIET_END
+def fetch_failed(state, now, exc):
+    """Сайт не віддав дані: запам'ятати і повернути попередження, якщо час його слати (один раз)."""
+    fail = state.get("fetch_fail") or {"since": now.isoformat(timespec="minutes"), "alerted": False}
+    fail["error"] = str(exc)[:300]
+    state["fetch_fail"] = fail
+    log("сайт недоступний: {}".format(exc))
+    if fail["alerted"]:
+        return None
+    minutes = int((now - datetime.fromisoformat(fail["since"])).total_seconds() // 60)
+    blocked = getattr(exc, "status", None) in BLOCK_CODES
+    if not blocked and minutes < OUTAGE_ALERT_MIN:
+        return None  # разовий збій — не шумимо
+    fail["alerted"] = True
+    if blocked:
+        reason = "Сайт LOE відмовляє в доступі (HTTP {}) — схоже, бота заблокували.".format(exc.status)
+    else:
+        reason = "Сайт LOE не відповідає вже {}.".format(fmt_duration(minutes))
+    return "🚫 <b>Не можу отримати графік</b>\n{}\n\nПоки це триває, сповіщень про зміни не буде. Перевіряйте вручну:\n{}".format(
+        reason, SITE
+    )
 
-    state_path = Path(args.state)
-    state = load_state(state_path)
-    snapshot = json.dumps(state, ensure_ascii=False, sort_keys=True)
 
-    items = load_items(state)
+def fetch_ok(state):
+    """Дані знову йдуть: скинути збій і повернути «відновилося», якщо про збій попереджали."""
+    fail = state.get("fetch_fail")
+    state["fetch_fail"] = None
+    if fail and fail.get("alerted"):
+        return "✅ <b>Доступ до сайту LOE відновився</b>\nСповіщення про зміни знову працюють."
+    return None
 
-    if args.status:
-        print(status_report(state, items, now))
-        return 0
 
+def fetch_items(state, now):
+    """-> (items або None, службове повідомлення або None). FetchError не пропускає назовні."""
+    try:
+        items = load_items(state)
+    except FetchError as exc:
+        return None, fetch_failed(state, now, exc)
+    return items, fetch_ok(state)
+
+
+def is_asleep(now):
+    return SLEEP_START <= now.hour < SLEEP_END
+
+
+def run_once(state, now):
+    """Повний прохід для бойового запуску: -> текст для Telegram або None. Стан оновлює на місці."""
+    if is_asleep(now):
+        log("{:%H:%M} — нічна пауза {:02d}:00–{:02d}:00, сайт не опитую".format(now, SLEEP_START, SLEEP_END))
+        return None
+    items, notice = fetch_items(state, now)
+    text = step(state, items, now) if items is not None else None
+    return "\n\n".join(part for part in (notice, text) if part) or None
+
+
+def step(state, items, now):
+    """Один прохід над уже завантаженими пунктами: оновлює state і повертає текст для Telegram або None.
+
+    Спільне для CLI (стан у файлі) і Azure Function (стан у blob). Нічого не шле і не зберігає.
+    """
+    quiet = is_quiet(now)
     found, parse_errors = parse_slots(items)
 
     events = detect_events(state, found)
@@ -519,7 +582,7 @@ def main():
     if quiet:
         state["pending"] = pending + events
         if events:
-            print(
+            log(
                 "тиха ніч ({:%H:%M}) — {} {} відкладено до {:02d}:00".format(
                     now, len(events), plural(len(events), "подію", "події", "подій"), QUIET_END
                 )
@@ -534,10 +597,10 @@ def main():
 
     heartbeat = now.strftime("%d.%m.%Y")
     if state.get("heartbeat") != heartbeat:
-        state["heartbeat"] = heartbeat  # тримає cron живим: ~1 коміт на добу
+        state["heartbeat"] = heartbeat  # ~1 запис на добу: у --status видно, що бот живий
 
     for event in events:
-        print(
+        log(
             "ПОДІЯ {} {}: {} -> {}".format(
                 event["kind"], event["date"], fmt_intervals(event["before"]), fmt_intervals(event["after"])
             )
@@ -547,7 +610,37 @@ def main():
             "{}: {}".format(date, fmt_intervals(state["schedules"][date].get("intervals")))
             for date in sorted(state["schedules"], key=date_key)
         )
-        print("змін для групи {} немає ({})".format(GROUP, current or "стан порожній"))
+        log("змін для групи {} немає ({})".format(GROUP, current or "стан порожній"))
+
+    return text
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Нотифікації про зміну графіка відключень для групи 2.1")
+    ap.add_argument("--dry-run", action="store_true", help="нічого не слати і не записувати стан")
+    ap.add_argument("--now", metavar="HH:MM", help="підмінити локальний час (тест тихої ночі)")
+    ap.add_argument("--status", action="store_true", help="показати поточний стан і що на сайті (нічого не слати й не писати)")
+    ap.add_argument("--selftest", action="store_true", help="прогнати парсер по архіву і вийти")
+    ap.add_argument("--state", default=str(Path(__file__).with_name("state.json")))
+    args = ap.parse_args()
+
+    if args.selftest:
+        return selftest()
+
+    now = datetime.now(KYIV)
+    if args.now:
+        hour, minute = (int(part) for part in args.now.split(":"))
+        now = now.replace(hour=hour, minute=minute)
+
+    state_path = Path(args.state)
+    state = load_state(state_path)
+    snapshot = json.dumps(state, ensure_ascii=False, sort_keys=True)
+
+    if args.status:
+        print(status_report(state, load_items(state), now))
+        return 0
+
+    text = run_once(state, now)
 
     if text and args.dry_run:
         print("\n--- DRY RUN, повідомлення не надіслано ---")
@@ -558,7 +651,7 @@ def main():
         if not token or not chat_id:
             print("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID не задані", file=sys.stderr)
             return 1
-        send_telegram(text, token, chat_id)
+        send_telegram(text, token, chat_id, silent=is_quiet(now))
         print("надіслано в Telegram ({} символів)".format(len(text)))
 
     if args.dry_run:

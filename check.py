@@ -338,7 +338,7 @@ def rel_day(date, now):
 
 
 def span(ival):
-    return "з {} по {}".format(*ival)  # так само, як на картинці LOE
+    return "{}–{}".format(*ival)
 
 
 def overlaps(a, b):
@@ -346,49 +346,30 @@ def overlaps(a, b):
 
 
 def diff_lines(before, after):
-    """Рядки інтервалів із позначками, що саме змінилося відносно before."""
+    """Рядки інтервалів: 🔴 без змін або новий графік, 🔄 змінений/новий інтервал, 🟢 скасований."""
     before, after = before or [], after or []
     removed = [ival for ival in before if ival not in after]
     consumed = []
     rows = []  # (початок у хвилинах, рядок)
     for ival in after:
-        if ival in before:
-            rows.append((to_minutes(ival[0]), "🔴 " + span(ival)))
-            continue
-        was = [old for old in removed if overlaps(old, ival)]
-        consumed.extend(was)
-        note = "було " + fmt_intervals(was) if was else "нове"
-        rows.append((to_minutes(ival[0]), "🔴 <b>{}</b>  <i>{}</i>".format(span(ival), note)))
+        mark = "🔴" if ival in before else "🔄"
+        consumed.extend(old for old in removed if overlaps(old, ival))
+        rows.append((to_minutes(ival[0]), "{} <b>{}</b>".format(mark, span(ival))))
     for ival in removed:
         if ival not in consumed:
-            rows.append((to_minutes(ival[0]), "🟢 <s>{}</s>  <i>скасовано</i>".format(span(ival))))
+            rows.append((to_minutes(ival[0]), "🟢 <s>{}</s>".format(span(ival))))
     return [row for _, row in sorted(rows, key=lambda r: r[0])]
 
 
 def event_block(event, now):
-    """Картка групи в стилі картинки LOE: дата, «2.1 · Електроенергії немає», рядки «з … по …»."""
+    """Заголовок СЬОГОДНІ / ЗАВТРА, далі кожне відключення окремим рядком."""
     kind, before, after = event["kind"], event.get("before"), event["after"]
     rel = rel_day(event["date"], now)
-    head = "<b>{}</b>".format(event["date"]) + (" · " + rel if rel else "")
-    if kind == "new":
-        head = "🗓 " + head
-    elif kind == "restored":
-        head = "✅ " + head + " · відключення скасовано"
-    else:
-        head = "🔄 " + head + " · графік змінився"
-
+    head = "<b>{}</b>".format(rel.upper() if rel else event["date"])
     if not after:
-        rows = ["<b>{}</b>  Електроенергія є".format(GROUP)]
-        if before:
-            rows += [""] + ["<s>{}</s>".format(span(i)) for i in before]
-        return "{}\n<blockquote>{}</blockquote>".format(head, "\n".join(rows))
-
-    lines = diff_lines(before, after) if kind == "changed" else ["🔴 " + span(i) for i in after]
-    total = "Без світла <b>{}</b>".format(fmt_duration(total_minutes(after)))
-    if kind == "changed" and total_minutes(before) != total_minutes(after):
-        total += "  <i>(було {})</i>".format(fmt_duration(total_minutes(before)))
-    card = ["<b>{}</b>  Електроенергії немає".format(GROUP), ""] + lines + ["", total]
-    return "{}\n<blockquote>{}</blockquote>".format(head, "\n".join(card))
+        return "{}\n\n🟢 Світло буде весь день".format(head)
+    lines = diff_lines(before, after) if kind == "changed" else ["🔴 <b>{}</b>".format(span(i)) for i in after]
+    return "{}\n\n{}".format(head, "\n".join(lines))
 
 
 def merge_events(events):
@@ -419,11 +400,6 @@ def compose(events, pending, now):
     if pending:
         parts.append("🌙 <i>Поки була нічна тиша:</i>")
     parts.extend(event_block(event, now) for event in shown)
-    asof = next((e["asof"] for e in reversed(pending + events) if e.get("asof")), "")
-    footer = '<a href="{}">poweron.loe.lviv.ua</a>'.format(SITE)
-    if asof:
-        footer = "<i>Інформація станом на {}</i>\n{}".format(asof, footer)
-    parts.append(footer)
     return "\n\n".join(parts)
 
 

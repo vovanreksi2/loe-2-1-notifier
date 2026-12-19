@@ -6,7 +6,7 @@ POST /api/telegram — webhook бота: /start, /stop, /status для будь-
 
 App settings:
   TELEGRAM_BOT_TOKEN — токен бота
-  TELEGRAM_CHAT_ID — основний чат (власник): службові попередження і перший підписник
+  TELEGRAM_CHAT_ID — основний чат (власник), підписаний від початку
   CHECK_SCHEDULE — NCRONTAB з секундами, напр. "0 */5 * * * *" (задає infra/main.bicep)
   AzureWebJobsStorage — Azure створює сам; у ньому ж лежать стан loe-state/state.json
     і підписники loe-state/subscribers.json
@@ -47,17 +47,13 @@ def watch(
 
     now = datetime.now(check.KYIV)
     # недоступність сайту не кидає виняток: інакше output binding не запише лічильник збою
-    notice, text = check.run_parts(state, now)
-    token, owner = os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"]
-    silent = check.is_quiet(now)
+    # службові попередження й зміни графіка йдуть усім підписникам
+    text = check.run_once(state, now)
 
     # спершу шлемо, потім пишемо стан: якщо Telegram упав, наступний запуск спробує ще раз
-    if notice:
-        check.send_telegram(notice, token, owner, silent=silent)  # службове — лише власнику
-        logging.info("службове повідомлення надіслано")
     if text:
-        chats = check.subscribers_from_json(subs_in or "", owner)
-        delivered, gone = check.send_many(text, token, chats, silent=silent)
+        chats = check.subscribers_from_json(subs_in or "", os.environ["TELEGRAM_CHAT_ID"])
+        delivered, gone = check.send_many(text, os.environ["TELEGRAM_BOT_TOKEN"], chats, silent=check.is_quiet(now))
         logging.info("розіслано %d із %d підписників", len(delivered), len(chats))
         if gone:
             subs_out.set(check.subscribers_to_json([chat for chat in chats if chat not in gone]))

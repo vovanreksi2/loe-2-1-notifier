@@ -630,7 +630,7 @@ def is_asleep(now):
 
 
 def run_parts(state, now):
-    """Повний прохід: -> (службове повідомлення для власника, текст про графік для підписників). Стан оновлює на місці."""
+    """Повний прохід: -> (службове повідомлення, текст про графік). Стан оновлює на місці."""
     if is_asleep(now):
         log("{:%H:%M} — нічна пауза {:02d}:00–{:02d}:00, сайт не опитую".format(now, SLEEP_START, SLEEP_END))
         return None, None
@@ -640,7 +640,7 @@ def run_parts(state, now):
 
 
 def run_once(state, now):
-    """Як run_parts(), але одним текстом (CLI шле все в один чат)."""
+    """Як run_parts(), але одним текстом: службове, потім графік."""
     return "\n\n".join(part for part in run_parts(state, now) if part) or None
 
 

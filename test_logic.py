@@ -276,7 +276,7 @@ check_that("run_once при бані -> лише попередження", "з�
 st = state()
 st["fetch_fail"] = None
 notice, text = check.run_parts(st, NOW)
-check_that("run_parts: попередження окремо від графіка (лише власнику)", ("заблокували" in (notice or ""), text), (True, None))
+check_that("run_parts: попередження окремо від графіка", ("заблокували" in (notice or ""), text), (True, None))
 check.load_items = real_load
 
 print("\nнічна пауза 01:00–06:00")

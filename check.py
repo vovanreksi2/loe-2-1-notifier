@@ -403,6 +403,49 @@ def compose(events, pending, now):
     return "\n\n".join(parts)
 
 
+def current_schedule(state, now):
+    """Графік на сьогодні й завтра зі стану — те, що бот востаннє бачив на сайті (оновлюється кожні 5 хв)."""
+    schedules = state.get("schedules") or {}
+    result = {"group": GROUP}
+    for key, day in (("today", now), ("tomorrow", now + timedelta(days=1))):
+        date = day.strftime("%d.%m.%Y")
+        saved = schedules.get(date)
+        result[key] = {
+            "date": date,
+            "published": saved is not None,
+            "intervals": saved.get("intervals") if saved else None,
+            "asof": saved.get("asof") if saved else None,
+        }
+    return result
+
+
+def status_text(state, now):
+    """Відповідь на /status: сьогодні й завтра в тому ж вигляді, що й сповіщення."""
+    sched = current_schedule(state, now)
+    parts = []
+    for key in ("today", "tomorrow"):
+        day = sched[key]
+        if day["published"]:
+            parts.append(event_block({"kind": "new", "date": day["date"], "before": None, "after": day["intervals"]}, now))
+        else:
+            parts.append("<b>{}</b>\n\nГрафіка ще немає".format(rel_day(day["date"], now).upper()))
+    return "\n\n".join(parts)
+
+
+def handle_update(update, chat_id, state, now):
+    """Оновлення від Telegram (webhook) -> текст відповіді або None.
+
+    Відповідаємо лише на /status і лише в свій чат (TELEGRAM_CHAT_ID): бот публічний, знайти його може будь-хто.
+    """
+    message = (update or {}).get("message") or {}
+    words = (message.get("text") or "").split()
+    if not words or words[0].split("@")[0].lower() != "/status":
+        return None
+    if str((message.get("chat") or {}).get("id")) != str(chat_id):
+        return None
+    return status_text(state, now)
+
+
 def send_telegram(text, token, chat_id, silent=False):
     payload = json.dumps(
         {

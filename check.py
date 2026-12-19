@@ -403,6 +403,22 @@ def compose(events, pending, now):
     return "\n\n".join(parts)
 
 
+def current_schedule(state, now):
+    """Графік на сьогодні й завтра зі стану — те, що бот востаннє бачив на сайті (оновлюється кожні 5 хв)."""
+    schedules = state.get("schedules") or {}
+    result = {"group": GROUP}
+    for key, day in (("today", now), ("tomorrow", now + timedelta(days=1))):
+        date = day.strftime("%d.%m.%Y")
+        saved = schedules.get(date)
+        result[key] = {
+            "date": date,
+            "published": saved is not None,
+            "intervals": saved.get("intervals") if saved else None,
+            "asof": saved.get("asof") if saved else None,
+        }
+    return result
+
+
 def send_telegram(text, token, chat_id, silent=False):
     payload = json.dumps(
         {

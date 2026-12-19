@@ -181,6 +181,12 @@ check_that("тривалість з хвилинами", check.fmt_duration(330)
 check_that("лише хвилини", check.fmt_duration(30), "30 хв")
 check_that("сортування дат", check.date_key("01.01.2027") > check.date_key("31.12.2026"), True)
 
+print("\nграфік для HTTP")
+sched = check.current_schedule(state({"15.12.2026": {"intervals": [["16:00", "19:00"]], "asof": "11:50 15.12.2026"}}), NOW)
+check_that("сьогодні зі стану", sched["today"], {"date": "15.12.2026", "published": True, "intervals": [["16:00", "19:00"]], "asof": "11:50 15.12.2026"})
+check_that("завтра ще не опубліковано", sched["tomorrow"], {"date": "16.12.2026", "published": False, "intervals": None, "asof": None})
+check_that("група", sched["group"], "2.1")
+
 print("\nstatus_report")
 live = {"today": {"id": 238, "rawHtml": html("15.12.2026", "Електроенергії немає з 16:00 до 20:30.")}, "tomorrow": {"id": 256, "rawHtml": ""}}
 report = check.status_report(state({"15.12.2026": {"intervals": [["16:00", "19:00"]], "asof": "x"}}), live, NOW)

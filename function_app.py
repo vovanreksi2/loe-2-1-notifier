@@ -1,4 +1,4 @@
-"""Azure Function: кожні 5 хв перевіряє графік 2.1 і шле зміни в Telegram.
+"""Azure Functions: кожні 5 хв перевіряє графік 2.1 і шле зміни в Telegram; GET /api/schedule віддає графік.
 
 Уся логіка — у check.py (той самий код, що й для локального CLI). Тут лише обв'язка Azure:
 таймер, стан у blob-сховищі і секрети з налаштувань застосунку.
@@ -12,6 +12,7 @@ App settings:
 не прочитають старий стан одночасно — це заміна `concurrency` з GitHub Actions.
 """
 
+import json
 import logging
 import os
 from datetime import datetime
@@ -49,3 +50,12 @@ def watch(timer: func.TimerRequest, state_in: str, state_out: func.Out[str]) -> 
     if after != before:
         state_out.set(after)
         logging.info("стан оновлено")
+
+
+@app.route(route="schedule", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
+@app.blob_input(arg_name="state_in", path=STATE_BLOB, connection="AzureWebJobsStorage", data_type="string")
+def schedule(req: func.HttpRequest, state_in: str) -> func.HttpResponse:
+    """Графік на сьогодні й завтра у JSON. Потрібен ключ функції: ?code=... або заголовок x-functions-key."""
+    state = check.state_from_json(state_in or "", STATE_BLOB)
+    body = check.current_schedule(state, datetime.now(check.KYIV))
+    return func.HttpResponse(json.dumps(body, ensure_ascii=False), mimetype="application/json", charset="utf-8")

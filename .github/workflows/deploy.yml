@@ -80,7 +80,7 @@ jobs:
           sku: flexconsumption
           remote-build: true # залежності з requirements.txt ставить Azure
 
-      - name: Webhook Telegram для /status
+      - name: Webhook Telegram для команд
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           HOST: ${{ steps.infra.outputs.host }}
@@ -95,5 +95,5 @@ jobs:
             --data-urlencode 'allowed_updates=["message"]'
           echo
           curl -fsS "$api/setMyCommands" \
-            --data-urlencode 'commands=[{"command":"status","description":"Графік на сьогодні й завтра"}]'
+            --data-urlencode 'commands=[{"command":"status","description":"Графік на сьогодні й завтра"},{"command":"start","description":"Підписатися на зміни графіка"},{"command":"stop","description":"Відписатися"}]'
           echo

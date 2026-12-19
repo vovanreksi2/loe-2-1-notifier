@@ -443,18 +443,77 @@ def webhook_secret(token):
     return hmac.new(token.encode("utf-8"), b"loe-2-1-notifier telegram webhook", hashlib.sha256).hexdigest()
 
 
-def handle_update(update, chat_id, state, now):
-    """Оновлення від Telegram (webhook) -> текст відповіді або None.
+def subscribers_from_json(text, owner):
+    """Підписники з blob: {"chats": ["123", ...]}. Поки файлу немає — підписаний лише основний чат."""
+    data = None
+    try:
+        data = json.loads(text) if text else None
+    except json.JSONDecodeError:
+        log("список підписників пошкоджений — лишаю тільки основний чат")
+    if not isinstance(data, dict) or not isinstance(data.get("chats"), list):
+        return [str(owner)] if owner else []
+    return [str(chat) for chat in data["chats"]]
 
-    Відповідаємо лише на /status і лише в свій чат (TELEGRAM_CHAT_ID): бот публічний, знайти його може будь-хто.
+
+def subscribers_to_json(chats):
+    return json.dumps({"chats": chats}, indent=2) + "\n"
+
+
+HELP = "/status — графік зараз, /stop — відписатися."
+
+
+def handle_update(update, subscribers, state, now):
+    """Оновлення від Telegram (webhook) -> (chat_id, текст відповіді, новий список підписників або None).
+
+    Бот відкритий для всіх: /start підписує чат, /stop відписує, /status показує графік будь-кому.
+    Невідомий текст -> (chat_id, None, None): мовчимо.
     """
     message = (update or {}).get("message") or {}
+    chat = (message.get("chat") or {}).get("id")
     words = (message.get("text") or "").split()
-    if not words or words[0].split("@")[0].lower() != "/status":
-        return None
-    if str((message.get("chat") or {}).get("id")) != str(chat_id):
-        return None
-    return status_text(state, now)
+    command = words[0].split("@")[0].lower() if words else ""
+    if chat is None or command not in ("/start", "/stop", "/status"):
+        return None, None, None
+    chat = str(chat)
+    if command == "/status":
+        return chat, status_text(state, now), None
+    if command == "/start":
+        if chat in subscribers:
+            return chat, "Ви вже підписані.\n" + HELP + "\n\n" + status_text(state, now), None
+        text = "✅ Підписку оформлено: надсилатиму зміни графіка відключень для групи {}.\n{}\n\n{}".format(
+            GROUP, HELP, status_text(state, now)
+        )
+        return chat, text, subscribers + [chat]
+    if chat not in subscribers:
+        return chat, "Ви не підписані. /start — підписатися.", None
+    return chat, "Підписку скасовано. /start — підписатися знову.", [c for c in subscribers if c != chat]
+
+
+def send_many(text, token, chats, silent=False):
+    """Розсилка підписникам -> (доставлено, вибули). Вибули ті, хто заблокував бота чи видалив чат.
+
+    Решта помилок лише журналюються, щоб один збійний чат не повторював розсилку всім іншим;
+    виняток — лише якщо не доставлено нікому (схоже, лежить сам Telegram).
+    """
+    delivered, gone, errors = [], [], []
+    for chat in chats:
+        try:
+            send_telegram(text, token, chat, silent=silent)
+            delivered.append(chat)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")
+            if exc.code == 403 or (exc.code == 400 and "chat not found" in detail):
+                gone.append(chat)
+                log("чат {} більше недоступний ({}), прибираю з підписників".format(chat, exc.code))
+            else:
+                errors.append("{}: HTTP {} {}".format(chat, exc.code, detail[:200]))
+        except (OSError, RuntimeError) as exc:
+            errors.append("{}: {}".format(chat, exc))
+    for error in errors:
+        log("не вдалося надіслати {}".format(error))
+    if errors and not delivered:
+        raise RuntimeError("розсилка не вдалася: {}".format("; ".join(errors)))
+    return delivered, gone
 
 
 def send_telegram(text, token, chat_id, silent=False):
@@ -570,18 +629,23 @@ def is_asleep(now):
     return SLEEP_START <= now.hour < SLEEP_END
 
 
-def run_once(state, now):
-    """Повний прохід для бойового запуску: -> текст для Telegram або None. Стан оновлює на місці."""
+def run_parts(state, now):
+    """Повний прохід: -> (службове повідомлення, текст про графік). Стан оновлює на місці."""
     if is_asleep(now):
         log("{:%H:%M} — нічна пауза {:02d}:00–{:02d}:00, сайт не опитую".format(now, SLEEP_START, SLEEP_END))
-        return None
+        return None, None
     items, notice = fetch_items(state, now)
-    text = step(state, items, now) if items is not None else None
-    return "\n\n".join(part for part in (notice, text) if part) or None
+    alert, text = step_parts(state, items, now) if items is not None else (None, None)
+    return "\n\n".join(part for part in (notice, alert) if part) or None, text
 
 
-def step(state, items, now):
-    """Один прохід над уже завантаженими пунктами: оновлює state і повертає текст для Telegram або None.
+def run_once(state, now):
+    """Як run_parts(), але одним текстом: службове, потім графік."""
+    return "\n\n".join(part for part in run_parts(state, now) if part) or None
+
+
+def step_parts(state, items, now):
+    """Один прохід над уже завантаженими пунктами: оновлює state, -> (службове попередження, текст про графік).
 
     Спільне для CLI (стан у файлі) і Azure Function (стан у blob). Нічого не шле і не зберігає.
     """
@@ -622,8 +686,6 @@ def step(state, items, now):
             text = compose(events, pending, now)
         state["pending"] = []
 
-    if alert:
-        text = alert + "\n\n" + text if text else alert
 
     heartbeat = now.strftime("%d.%m.%Y")
     if state.get("heartbeat") != heartbeat:
@@ -642,7 +704,12 @@ def step(state, items, now):
         )
         log("змін для групи {} немає ({})".format(GROUP, current or "стан порожній"))
 
-    return text
+    return alert, text
+
+
+def step(state, items, now):
+    """Як step_parts(), але одним текстом: попередження, потім графік."""
+    return "\n\n".join(part for part in step_parts(state, items, now) if part) or None
 
 
 def main():

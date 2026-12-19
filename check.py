@@ -6,6 +6,8 @@
 """
 
 import argparse
+import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -430,6 +432,15 @@ def status_text(state, now):
         else:
             parts.append("<b>{}</b>\n\nГрафіка ще немає".format(rel_day(day["date"], now).upper()))
     return "\n\n".join(parts)
+
+
+def webhook_secret(token):
+    """secret_token для setWebhook, виведений із токена бота: окремий секрет зберігати не треба.
+
+    Підробити запит може лише той, хто знає токен, а з ним і так можна керувати ботом.
+    HMAC-SHA256 у hex — 64 символи 0-9a-f, Telegram такі приймає.
+    """
+    return hmac.new(token.encode("utf-8"), b"loe-2-1-notifier telegram webhook", hashlib.sha256).hexdigest()
 
 
 def handle_update(update, chat_id, state, now):

@@ -6,7 +6,6 @@ POST /api/telegram — webhook бота для команди /status.
 
 App settings:
   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID — як і раніше
-  TELEGRAM_WEBHOOK_SECRET — секрет webhook (setWebhook secret_token); порожній — /status вимкнено
   CHECK_SCHEDULE — NCRONTAB з секундами, напр. "0 */5 * * * *" (задає infra/main.bicep)
   AzureWebJobsStorage — Azure створює сам; у ньому ж лежить стан loe-state/state.json
 
@@ -68,9 +67,9 @@ def schedule(req: func.HttpRequest, state_in: str) -> func.HttpResponse:
 @app.blob_input(arg_name="state_in", path=STATE_BLOB, connection="AzureWebJobsStorage", data_type="string")
 def telegram(req: func.HttpRequest, state_in: str) -> func.HttpResponse:
     """Webhook Telegram. Справжність перевіряє заголовок X-Telegram-Bot-Api-Secret-Token, а не ключ функції."""
-    secret = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
+    token = os.environ["TELEGRAM_BOT_TOKEN"]
     got = req.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
-    if not secret or not hmac.compare_digest(got, secret):
+    if not hmac.compare_digest(got, check.webhook_secret(token)):
         return func.HttpResponse(status_code=403)
     try:
         update = req.get_json()
@@ -82,6 +81,6 @@ def telegram(req: func.HttpRequest, state_in: str) -> func.HttpResponse:
     text = check.handle_update(update, chat_id, state, datetime.now(check.KYIV))
     if text:
         # виняток тут -> 500 -> Telegram повторить доставку
-        check.send_telegram(text, os.environ["TELEGRAM_BOT_TOKEN"], chat_id)
+        check.send_telegram(text, token, chat_id)
         logging.info("відповідь на /status надіслано")
     return func.HttpResponse(status_code=200)

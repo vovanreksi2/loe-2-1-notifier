@@ -202,6 +202,10 @@ check_that("/status з чужого чату -> мовчимо", check.handle_up
 check_that("інший текст -> мовчимо", check.handle_update(update_from("привіт"), "42", st_status, NOW), None)
 check_that("оновлення без повідомлення -> мовчимо", check.handle_update({"update_id": 2}, "42", st_status, NOW), None)
 
+secret = check.webhook_secret("123:abc")
+check_that("секрет webhook стабільний і з токена", (secret == check.webhook_secret("123:abc"), secret == check.webhook_secret("123:abd")), (True, False))
+check_that("секрет webhook у допустимих для Telegram символах", (len(secret), set(secret) <= set("0123456789abcdef")), (64, True))
+
 print("\nstatus_report")
 live = {"today": {"id": 238, "rawHtml": html("15.12.2026", "Електроенергії немає з 16:00 до 20:30.")}, "tomorrow": {"id": 256, "rawHtml": ""}}
 report = check.status_report(state({"15.12.2026": {"intervals": [["16:00", "19:00"]], "asof": "x"}}), live, NOW)

@@ -52,7 +52,6 @@ jobs:
           SCHEDULE: ${{ vars.CHECK_SCHEDULE || '0 */5 * * * *' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
         run: |
           test -n "$RG" || { echo "::error::задайте змінну репозиторію AZURE_RESOURCE_GROUP"; exit 1; }
           out=$(az deployment group create \
@@ -62,7 +61,6 @@ jobs:
             --parameters checkSchedule="$SCHEDULE" \
                          telegramBotToken="$TELEGRAM_BOT_TOKEN" \
                          telegramChatId="$TELEGRAM_CHAT_ID" \
-                         telegramWebhookSecret="$TELEGRAM_WEBHOOK_SECRET" \
             --query properties.outputs -o json)
           app=$(jq -r .functionAppName.value <<<"$out")
           host=$(jq -r .functionAppHost.value <<<"$out")
@@ -85,17 +83,15 @@ jobs:
       - name: Webhook Telegram для /status
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
           HOST: ${{ steps.infra.outputs.host }}
         run: |
-          if [ -z "$TELEGRAM_WEBHOOK_SECRET" ]; then
-            echo "::notice::секрет TELEGRAM_WEBHOOK_SECRET не задано — команда /status вимкнена"
-            exit 0
-          fi
+          # той самий секрет, що рахує функція: check.webhook_secret(токен)
+          secret=$(python3 -c 'import os, check; print(check.webhook_secret(os.environ["TELEGRAM_BOT_TOKEN"]))')
+          echo "::add-mask::$secret"
           api="https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}"
           curl -fsS "$api/setWebhook" \
             --data-urlencode "url=https://${HOST}/api/telegram" \
-            --data-urlencode "secret_token=${TELEGRAM_WEBHOOK_SECRET}" \
+            --data-urlencode "secret_token=${secret}" \
             --data-urlencode 'allowed_updates=["message"]'
           echo
           curl -fsS "$api/setMyCommands" \
